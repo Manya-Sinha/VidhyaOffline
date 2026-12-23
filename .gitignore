@@ -1,0 +1,72 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Node.js and generated frontend build
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/build/
+static/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.npm/
+
+# Application data, databases, and uploaded documents
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+backend/lancedb_data/
+backend/static/uploads/
+
+# Downloaded AI models and local model caches
+backend/models/
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+logs/
+tmp/
+temp/
+.cache/
+
+# IDE and editor files
+.vscode/
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.swp
+
+# Operating system files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Archives and generated packages
+*.zip
+*.tar
+*.tar.gz
+*.whl

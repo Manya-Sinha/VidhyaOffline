@@ -1,0 +1,103 @@
+import { Link } from 'react-router-dom';
+import { getActivity } from '../api/preferences';
+import { useStudy } from '../context/StudyContext';
+
+const studyTools = [
+  { title: 'AI Tutor', description: 'Ask a question and learn step by step.', path: '/ai-tutor', icon: '✦' },
+  { title: 'My Books', description: 'Upload and organize your PDF textbooks.', path: '/my-books', icon: '▤' },
+  { title: 'Summarizer', description: 'Turn a textbook into clear key points.', path: '/summarizer', icon: '≡' },
+  { title: 'Quiz Generator', description: 'Practice with questions from your books.', path: '/quiz-generator', icon: '?' },
+  { title: 'Flashcards', description: 'Review important ideas with quick cards.', path: '/flashcards', icon: '▣' },
+  { title: 'Preferences', description: 'Choose your AI response language and theme.', path: '/settings', icon: '⚙' },
+];
+
+function Dashboard() {
+  const { documents, isLoadingBooks, booksError: error, profile } = useStudy();
+  const bookCount = isLoadingBooks ? null : documents.length;
+  const activity = getActivity();
+  const questionCount = activity.filter((item) => item.kind === 'question').length;
+  const quizCount = activity.filter((item) => item.kind === 'quiz').length;
+
+  return (
+    <div className="page dashboard">
+      <section className="welcome-panel">
+        <p className="eyebrow">Class {profile.grade} · {profile.language}</p>
+        <h1>Your learning space, ready when you are.</h1>
+        <p>Keep your books close, ask questions, and turn what you learn into practice — even offline.</p>
+        <div className="confirm-actions">
+          <Link className="button" to="/ai-tutor">Start with the AI Tutor <span aria-hidden="true">→</span></Link>
+          <Link className="button button-secondary" to="/profile">Edit Student Profile</Link>
+        </div>
+      </section>
+
+      <section aria-labelledby="progress-heading">
+        <div className="section-heading">
+          <div>
+            <h2 id="progress-heading">Your study snapshot</h2>
+            <p>Activity saved on this device.</p>
+          </div>
+        </div>
+        <div className="stats-grid">
+          <div className="stat-card">
+            <span className="stat-label">Books uploaded</span>
+            <strong>{bookCount === null ? '—' : bookCount}</strong>
+          </div>
+          <div className="stat-card">
+            <span className="stat-label">AI questions</span>
+            <strong>{questionCount}</strong>
+          </div>
+          <div className="stat-card">
+            <span className="stat-label">Quizzes generated</span>
+            <strong>{quizCount}</strong>
+          </div>
+          <div className="stat-card">
+            <span className="stat-label">Recent study actions</span>
+            <strong>{activity.length}</strong>
+          </div>
+        </div>
+        {error && <p className="error-message" role="status">{error}</p>}
+      </section>
+
+      <section aria-labelledby="tools-heading">
+        <div className="section-heading">
+          <div>
+            <h2 id="tools-heading">Pick up where you need help</h2>
+            <p>Choose a tool to start your next study session.</p>
+          </div>
+        </div>
+        <div className="feature-grid">
+          {studyTools.map((tool) => (
+            <Link className="feature-card" to={tool.path} key={tool.path}>
+              <span className="feature-icon" aria-hidden="true">{tool.icon}</span>
+              <h3>{tool.title}</h3>
+              <p>{tool.description}</p>
+              <span className="feature-open">Open tool <span aria-hidden="true">→</span></span>
+            </Link>
+          ))}
+        </div>
+      </section>
+
+      <section className="panel recent-panel" aria-labelledby="recent-heading">
+        <h2 className="panel-title" id="recent-heading">Recent activity</h2>
+        {activity.length ? (
+          <ul className="activity-list">
+            {activity.slice(0, 5).map((item, index) => (
+              <li key={`${item.createdAt}-${index}`}>
+                <span className="activity-dot" aria-hidden="true" />
+                <span>{item.label}</span>
+                <time dateTime={item.createdAt}>
+                  {new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+                    .format(new Date(item.createdAt))}
+                </time>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="panel-copy">Your study activity will show here after your first session.</p>
+        )}
+      </section>
+    </div>
+  );
+}
+
+export default Dashboard;

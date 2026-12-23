@@ -1,0 +1,764 @@
+import json
+import random
+import re
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
+from sqlmodel import delete, select
+
+from .db import RecentQuizQuestion, get_session, utc_now_iso
+from .ollama_client import call_ollama_chat
+from .rag import (
+    _tokenize_keywords,
+    get_book_chunks,
+    retrieve_relevant_chunks,
+)
+from .routes.ai import StudentProfile, _grade_guidance, _grade_short_reminder
+
+router = APIRouter()
+
+_FRONT_MATTER_MARKERS = (
+    "textbook committee",
+    "chairperson",
+    "editorial board",
+    "first edition",
+    "reprint",
+    "all rights reserved",
+    "preface",
+    "foreword",
+    "acknowledgement",
+    "printed by",
+    "isbn",
+    "note to teachers",
+    "constitution of india",
+    "fundamental duties",
+)
+
+
+class StudyGenerateRequest(BaseModel):
+    filename: str
+    count: int = Field(default=5, ge=1, le=15)
+    topic: str = ""
+    summaryType: str = "chapter"  # "chapter" or "key_points"
+    excludeQuestions: list[str] = Field(default_factory=list)
+    profile: StudentProfile | None = None
+
+
+def _is_front_matter(text: str) -> bool:
+    lower = text.lower()
+    hits = sum(1 for marker in _FRONT_MATTER_MARKERS if marker in lower)
+    return hits >= 2 or (len(text) < 120 and ("contents" in lower or "syllabus" in lower))
+
+
+def _select_study_chunks(
+    filename: str,
+    topic: str = "",
+    max_chunks: int = 8,
+    max_chars: int = 6800,
+    randomize_sampling: bool = False,
+) -> list[dict[str, Any]]:
+    topic_clean = (topic or "").strip()
+    if topic_clean:
+        chunks = retrieve_relevant_chunks(topic_clean, filename=filename, top_k=max_chunks)
+    else:
+        all_chunks = get_book_chunks(filename)
+        content_chunks = [c for c in all_chunks if not _is_front_matter(c["text"])]
+        pool = content_chunks if len(content_chunks) >= 2 else all_chunks
+        if len(pool) <= max_chunks:
+            chunks = list(pool)
+        elif randomize_sampling:
+            indices = sorted(random.sample(range(len(pool)), max_chunks))
+            chunks = [pool[i] for i in indices]
+        else:
+            step = len(pool) / max_chunks
+            chunks = [pool[int(i * step)] for i in range(max_chunks)]
+
+    selected: list[dict[str, Any]] = []
+    total_chars = 0
+    for chunk in chunks:
+        piece_len = len(chunk["text"])
+        if selected and total_chars + piece_len > max_chars:
+            break
+        selected.append(chunk)
+        total_chars += piece_len
+    return selected
+
+
+def _format_context(chunks: list[dict[str, Any]]) -> str:
+    return "\n\n".join(f"[Page {c['page_number']}]\n{c['text']}" for c in chunks)
+
+
+def _match_best_page(text: str, chunks: list[dict[str, Any]], hinted_page: Any = None) -> int:
+    valid_pages = {int(c["page_number"]) for c in chunks}
+    if isinstance(hinted_page, int) and hinted_page in valid_pages:
+        return hinted_page
+
+    tokens = _tokenize_keywords(text)
+    best_page = int(chunks[0]["page_number"]) if chunks else 1
+    best_overlap = -1
+    for chunk in chunks:
+        chunk_tokens = _tokenize_keywords(chunk["text"])
+        overlap = len(tokens & chunk_tokens)
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best_page = int(chunk["page_number"])
+    return best_page
+
+
+def _extract_json_list_or_field(raw: str, field_name: str) -> list[Any] | None:
+    if not raw:
+        return None
+    obj_start = raw.find("{")
+    obj_end = raw.rfind("}")
+    if obj_start >= 0 and obj_end > obj_start:
+        try:
+            obj = json.loads(raw[obj_start : obj_end + 1])
+            if isinstance(obj, dict) and isinstance(obj.get(field_name), list):
+                return obj[field_name]
+        except json.JSONDecodeError:
+            pass
+    start = raw.find("[")
+    end = raw.rfind("]")
+    if start < 0 or end <= start:
+        return None
+    try:
+        parsed = json.loads(raw[start : end + 1])
+        return parsed if isinstance(parsed, list) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def _is_bad_flashcard_text(front: str, back: str) -> bool:
+    if len(front) < 8 or len(back) < 6:
+        return True
+    combined = f"{front} {back}".lower()
+    if "_____" in combined or "complete the sentence" in combined or "fill in the blank" in combined:
+        return True
+    if front.endswith((",", ";", ":")):
+        return True
+    return False
+
+
+@router.get("/api/study/sections")
+async def get_book_sections(filename: str = Query(...)):
+    try:
+        chunks = get_book_chunks(filename)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    pages = sorted({int(c["page_number"]) for c in chunks})
+    return {
+        "filename": filename,
+        "totalPages": len(pages),
+        "chunkCount": len(chunks),
+    }
+
+
+@router.post("/api/study/flashcards")
+async def generate_flashcards(req: StudyGenerateRequest):
+    prof = req.profile or StudentProfile()
+    language = (prof.language or "English").strip() or "English"
+
+    try:
+        chunks = _select_study_chunks(
+            req.filename,
+            topic=req.topic,
+            max_chunks=min(8, max(5, req.count)),
+            max_chars=6000,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    if not chunks:
+        raise HTTPException(status_code=422, detail="No readable textbook content found for flashcards.")
+
+    context_text = _format_context(chunks)
+    system_prompt = "\n".join(
+        [
+            "You are an expert school teacher creating high-quality revision flashcards from textbook content.",
+            _grade_guidance(prof.grade),
+            f"Write all flashcards in {language}.",
+            "STRICT QUALITY RULES:",
+            "- Use ONLY facts, definitions, concepts, and relationships explained in the textbook (never copy unanswered textbook exercises).",
+            "- 'front' must be a clear, specific question or concept prompt (never fill-in-the-blank '_____').",
+            "- 'back' must be a complete, educational explanatory answer (2-3 clear sentences giving the definition/fact plus why it matters or a brief example from the text).",
+            "- Vary card_type across Definition, Concept, Fact, and Relationship.",
+            "- Include the integer page_number from the [Page N] marker. Return ONLY valid JSON.",
+        ]
+    )
+
+    seen_fronts: set[str] = set()
+    cards: list[dict[str, Any]] = []
+
+    for attempt in range(2):
+        needed = req.count - len(cards)
+        if needed <= 0:
+            break
+        ask_count = needed if attempt == 0 else min(needed + 2, 12)
+        schema = {
+            "type": "object",
+            "properties": {
+                "cards": {
+                    "type": "array",
+                    "minItems": ask_count,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "front": {"type": "string"},
+                            "back": {"type": "string"},
+                            "card_type": {"type": "string"},
+                            "page_number": {"type": "integer"},
+                        },
+                        "required": ["front", "back", "card_type", "page_number"],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "required": ["cards"],
+            "additionalProperties": False,
+        }
+        avoid_block = ""
+        if cards:
+            avoid_lines = "\n".join(f"- {c['front']}" for c in cards)
+            avoid_block = f"\nDo NOT repeat these cards:\n{avoid_lines}\n"
+
+        user_prompt = (
+            f"Create exactly {ask_count} distinct revision flashcards from '{req.filename}'"
+            + (f" focusing on '{req.topic}'" if req.topic.strip() else "")
+            + f". {_grade_short_reminder(prof.grade)}{avoid_block}\n"
+            + 'Return JSON: {"cards":[{"front":"...","back":"...","card_type":"Definition|Concept|Fact|Relationship","page_number":1}]}.\n\n'
+            + context_text
+        )
+
+        try:
+            raw = await call_ollama_chat(
+                [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+                response_format=schema,
+                num_predict=min(1800, 350 + ask_count * 240),
+                temperature=0.3 if attempt == 0 else 0.5,
+                repeat_penalty=1.12,
+                num_ctx=4096,
+            )
+        except Exception as exc:
+            if not cards:
+                raise HTTPException(status_code=503, detail=f"Local AI service error: {exc}") from exc
+            break
+
+        parsed = _extract_json_list_or_field(raw, "cards") or []
+        for item in parsed:
+            if not isinstance(item, dict):
+                continue
+            front = re.sub(r"\s+", " ", str(item.get("front", ""))).strip()
+            back = re.sub(r"\s+", " ", str(item.get("back", ""))).strip()
+            card_type = str(item.get("card_type", "Concept")).strip() or "Concept"
+            if _is_bad_flashcard_text(front, back):
+                continue
+            front_key = re.sub(r"[^a-z0-9\u0900-\u0dff]+", "", front.lower())
+            if not front_key or front_key in seen_fronts:
+                continue
+            seen_fronts.add(front_key)
+            page_num = _match_best_page(f"{front} {back}", chunks, item.get("page_number"))
+            cards.append(
+                {
+                    "front": front,
+                    "back": back,
+                    "card_type": card_type,
+                    "page": page_num,
+                    "source_reference": f"{req.filename}, Page {page_num}",
+                }
+            )
+            if len(cards) >= req.count:
+                break
+
+    if not cards:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not generate valid flashcards from this section. Try specifying a topic or generating again.",
+        )
+
+    pages_used = sorted({c["page"] for c in cards})
+    return {
+        "cards": cards,
+        "notice": f"Generated {len(cards)} textbook-grounded flashcards from pages {', '.join(map(str, pages_used))}.",
+        "sources": [{"filename": req.filename, "pages": pages_used}],
+    }
+
+
+def _clean_option(text: str) -> str:
+    cleaned = re.sub(r"^\s*(?:[A-Da-d]|[1-4])\s*[\).:-]\s*", "", str(text or "")).strip()
+    return re.sub(r"\s+", " ", cleaned)
+
+
+def _is_too_similar(tokens_a: set[str], existing_sets: list[set[str]], threshold: float = 0.65) -> bool:
+    if not tokens_a:
+        return False
+    for tokens_b in existing_sets:
+        union = tokens_a | tokens_b
+        if union and (len(tokens_a & tokens_b) / len(union)) >= threshold:
+            return True
+    return False
+
+
+def _load_recent_quiz_questions(filename: str) -> list[str]:
+    with get_session() as session:
+        rows = session.exec(
+            select(RecentQuizQuestion)
+            .where(RecentQuizQuestion.filename == filename)
+            .order_by(RecentQuizQuestion.id.desc())
+            .limit(10)
+        ).all()
+    return [r.question_text for r in rows]
+
+
+def _save_recent_quiz_questions(filename: str, topic: str, questions: list[str]) -> None:
+    if not questions:
+        return
+    topic_key = (topic or "").strip().lower()
+    now = utc_now_iso()
+    with get_session() as session:
+        for q in questions:
+            session.add(
+                RecentQuizQuestion(
+                    filename=filename,
+                    topic_key=topic_key,
+                    question_text=q,
+                    created_at=now,
+                )
+            )
+        session.commit()
+        all_rows = session.exec(
+            select(RecentQuizQuestion)
+            .where(RecentQuizQuestion.filename == filename)
+            .order_by(RecentQuizQuestion.id.desc())
+        ).all()
+        if len(all_rows) > 30:
+            stale_ids = [r.id for r in all_rows[30:] if r.id is not None]
+            if stale_ids:
+                session.exec(
+                    delete(RecentQuizQuestion).where(RecentQuizQuestion.id.in_(stale_ids))
+                )
+                session.commit()
+
+
+def _parse_quiz_candidates(
+    raw: str,
+    filename: str,
+    chunks: list[dict[str, Any]],
+    seen_token_sets: list[set[str]],
+    excluded_token_sets: list[set[str]],
+    max_needed: int,
+    existing_count: int,
+) -> list[dict[str, Any]]:
+    parsed = _extract_json_list_or_field(raw, "questions") or []
+    accepted: list[dict[str, Any]] = []
+
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        q_text = re.sub(r"\s+", " ", str(item.get("question", ""))).strip()
+        correct_answer = _clean_option(item.get("correct_answer", ""))
+        raw_wrong = item.get("wrong_options")
+        explanation = re.sub(r"\s+", " ", str(item.get("explanation", ""))).strip()
+
+        if len(q_text) < 10 or "_____" in q_text or "complete the sentence" in q_text.lower():
+            continue
+        if not correct_answer or not isinstance(raw_wrong, list) or len(raw_wrong) != 3:
+            continue
+        wrong_options = [_clean_option(opt) for opt in raw_wrong]
+        if any(not opt for opt in wrong_options):
+            continue
+        if len(correct_answer) >= 10 and correct_answer.lower() in q_text.lower():
+            continue
+
+        all_lower = {correct_answer.lower(), *(w.lower() for w in wrong_options)}
+        if ("true" in all_lower and "false" in all_lower) or ("yes" in all_lower and "no" in all_lower):
+            continue
+        if q_text.lower().startswith(("does ", "is ", "are ", "can ", "do ")) and any(
+            opt.lower().startswith(("yes", "no", "true", "false")) for opt in all_lower
+        ):
+            continue
+        if len(all_lower) != 4:
+            continue
+
+        q_tokens = _tokenize_keywords(q_text)
+        if _is_too_similar(q_tokens, excluded_token_sets, threshold=0.78):
+            continue
+        if _is_too_similar(q_tokens, seen_token_sets, threshold=0.75):
+            continue
+        seen_token_sets.append(q_tokens)
+
+        answer_index = (existing_count + len(accepted) + sum(ord(ch) for ch in q_text[:12])) % 4
+        options = list(wrong_options)
+        options.insert(answer_index, correct_answer)
+
+        page_num = _match_best_page(
+            f"{q_text} {correct_answer} {explanation}",
+            chunks,
+            item.get("page_number"),
+        )
+        accepted.append(
+            {
+                "question": q_text,
+                "options": options,
+                "answer": answer_index,
+                "explanation": explanation or f"Supported by {filename}, Page {page_num}.",
+                "page": page_num,
+                "source_reference": f"{filename}, Page {page_num}",
+            }
+        )
+        if len(accepted) >= max_needed:
+            break
+    return accepted
+
+
+@router.post("/api/study/quiz")
+async def generate_quiz(req: StudyGenerateRequest):
+    prof = req.profile or StudentProfile()
+    language = (prof.language or "English").strip() or "English"
+    topic_clean = (req.topic or "").strip()
+
+    try:
+        chunks = _select_study_chunks(
+            req.filename,
+            topic=topic_clean,
+            max_chunks=max(8, req.count + 3),
+            max_chars=6500,
+            randomize_sampling=not bool(topic_clean),
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    if not chunks:
+        raise HTTPException(status_code=422, detail="No readable textbook content found for quiz generation.")
+
+    recent_saved = _load_recent_quiz_questions(req.filename)
+    combined_excluded = []
+    seen_excl = set()
+    for q in [*(req.excludeQuestions or []), *recent_saved]:
+        cleaned = re.sub(r"\s+", " ", str(q or "")).strip()
+        if cleaned and cleaned.lower() not in seen_excl:
+            seen_excl.add(cleaned.lower())
+            combined_excluded.append(cleaned)
+    excluded_prompt_list = combined_excluded[:10]
+    excluded_token_sets = [_tokenize_keywords(q) for q in combined_excluded]
+
+    context_text = _format_context(chunks)
+    difficulty_note = (
+        "Keep questions concrete, straightforward, and easy to understand for primary students."
+        if prof.grade <= 5
+        else "Test conceptual understanding, reasoning, and application appropriate for the student's class."
+    )
+    system_prompt = "\n".join(
+        [
+            "You are an experienced school teacher designing textbook multiple-choice quizzes.",
+            _grade_guidance(prof.grade),
+            difficulty_note,
+            f"Write all questions, options, and explanations in {language}.",
+            "STRICT QUIZ QUALITY RULES:",
+            "- Base every question strictly on concepts explained in the TEXTBOOK CONTENT.",
+            "- Ask varied, meaningful Wh-/How/What/Why questions (never True/False, Yes/No, or fill-in-the-blank).",
+            "- Never give away the answer in the question wording.",
+            "- Give 1 clearly correct_answer, 3 plausible distinct wrong_options, a helpful 2-sentence educational explanation, and integer page_number.",
+            "- Return ONLY valid JSON.",
+        ]
+    )
+
+    questions: list[dict[str, Any]] = []
+    seen_token_sets: list[set[str]] = []
+
+    for attempt in range(3):
+        needed = req.count - len(questions)
+        if needed <= 0:
+            break
+
+        avoid_items = excluded_prompt_list + [q["question"] for q in questions]
+        avoid_block = ""
+        if avoid_items:
+            avoid_lines = "\n".join(f"- {q}" for q in avoid_items[:10])
+            avoid_block = f"\nAvoid repeating:\n{avoid_lines}\n"
+
+        topic_instruction = f" specifically on '{topic_clean}'" if topic_clean else ""
+        request_count = min(needed + 2, 12)
+        schema = {
+            "type": "object",
+            "properties": {
+                "questions": {
+                    "type": "array",
+                    "minItems": request_count,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "question": {"type": "string"},
+                            "correct_answer": {"type": "string"},
+                            "wrong_options": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "minItems": 3,
+                                "maxItems": 3,
+                            },
+                            "explanation": {"type": "string"},
+                            "page_number": {"type": "integer"},
+                        },
+                        "required": ["question", "correct_answer", "wrong_options", "explanation", "page_number"],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "required": ["questions"],
+            "additionalProperties": False,
+        }
+        user_prompt = (
+            f"Create exactly {request_count} fresh MCQs from '{req.filename}'{topic_instruction}. "
+            f"{_grade_short_reminder(prof.grade)}{avoid_block}"
+            + '\nReturn JSON: {"questions":[{"question":"...","correct_answer":"...","wrong_options":["...","...","..."],"explanation":"...","page_number":1}]}.\n\n'
+            + context_text
+        )
+
+        try:
+            raw = await call_ollama_chat(
+                [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+                response_format=schema,
+                num_predict=min(1900, 300 + request_count * 220),
+                temperature=0.45 if attempt == 0 else 0.65,
+                repeat_penalty=1.12,
+                num_ctx=4096,
+            )
+        except Exception as exc:
+            if not questions:
+                raise HTTPException(status_code=503, detail=f"Local AI service error: {exc}") from exc
+            break
+
+        batch = _parse_quiz_candidates(
+            raw=raw,
+            filename=req.filename,
+            chunks=chunks,
+            seen_token_sets=seen_token_sets,
+            excluded_token_sets=excluded_token_sets,
+            max_needed=needed,
+            existing_count=len(questions),
+        )
+        questions.extend(batch)
+
+    if not questions:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not generate fresh quiz questions from this section. Try another topic or generate again.",
+        )
+
+    _save_recent_quiz_questions(req.filename, topic_clean, [q["question"] for q in questions])
+
+    pages_used = sorted({q["page"] for q in questions})
+    return {
+        "questions": questions,
+        "topic": topic_clean,
+        "notice": f"Generated {len(questions)} fresh textbook-grounded quiz questions from pages {', '.join(map(str, pages_used))}.",
+        "sources": [{"filename": req.filename, "pages": pages_used}],
+    }
+
+
+@router.post("/api/study/summary")
+async def generate_summary(req: StudyGenerateRequest):
+    prof = req.profile or StudentProfile()
+    language = (prof.language or "English").strip() or "English"
+    summary_type = "key_points" if req.summaryType == "key_points" else "chapter"
+
+    try:
+        chunks = _select_study_chunks(
+            req.filename,
+            topic=req.topic,
+            max_chunks=9,
+            max_chars=7400,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    if not chunks:
+        raise HTTPException(status_code=422, detail="No readable textbook content found to summarize.")
+
+    context_text = _format_context(chunks)
+    mode_instruction = (
+        "Create comprehensive KEY-POINT STUDY NOTES covering every important topic, rule, definition, and syntax/example in the excerpts."
+        if summary_type == "key_points"
+        else "Create comprehensive, structured CHAPTER STUDY NOTES with an overview, detailed topic-by-topic sections (including explanations, examples, and exact SQL/code syntax or formulas where present in the text), key points, and important definitions."
+    )
+
+    system_prompt = "\n".join(
+        [
+            "You are an expert school teacher creating comprehensive, high-value study notes from textbook content.",
+            _grade_guidance(prof.grade),
+            f"Write the entire summary in {language}.",
+            mode_instruction,
+            "STRICT SUMMARY RULES:",
+            "- Cover ALL major concepts, subtopics, rules, examples, and SQL syntax/commands/formulas present in the textbook excerpts (do NOT give a tiny shallow summary).",
+            "- Use ONLY information grounded in the textbook excerpts. Never invent unrelated facts.",
+            "- Cite the integer page_number from the [Page N] marker on every section, key point, and definition.",
+            "- Return ONLY valid JSON matching the schema.",
+        ]
+    )
+
+    user_prompt = (
+        f"Create detailed study notes summarizing '{req.filename}'"
+        + (f" focusing on '{req.topic}'" if req.topic.strip() else "")
+        + f". {_grade_short_reminder(prof.grade)}\n"
+        + 'Schema: {"title":"...","overview":"...","sections":[{"heading":"...","explanation":"...","example_or_syntax":"...","page_number":1}],"key_points":[{"point":"...","page_number":1}],"definitions_and_examples":[{"term":"...","explanation":"...","page_number":1}]}.\n'
+        + "Include 4-5 rich sections (preserving exact SQL syntax, commands, or concrete examples in example_or_syntax when present in the text), 5-6 key_points, and 4-6 definitions_and_examples.\n\n"
+        + context_text
+    )
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string"},
+            "overview": {"type": "string"},
+            "sections": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "heading": {"type": "string"},
+                        "explanation": {"type": "string"},
+                        "example_or_syntax": {"type": "string"},
+                        "page_number": {"type": "integer"},
+                    },
+                    "required": ["heading", "explanation", "example_or_syntax", "page_number"],
+                    "additionalProperties": False,
+                },
+            },
+            "key_points": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "point": {"type": "string"},
+                        "page_number": {"type": "integer"},
+                    },
+                    "required": ["point", "page_number"],
+                    "additionalProperties": False,
+                },
+            },
+            "definitions_and_examples": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "term": {"type": "string"},
+                        "explanation": {"type": "string"},
+                        "page_number": {"type": "integer"},
+                    },
+                    "required": ["term", "explanation", "page_number"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["title", "overview", "sections", "key_points", "definitions_and_examples"],
+        "additionalProperties": False,
+    }
+
+    try:
+        raw = await call_ollama_chat(
+            [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+            response_format=schema,
+            num_predict=1350,
+            temperature=0.25,
+            repeat_penalty=1.12,
+            num_ctx=4096,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Local AI service error: {exc}") from exc
+
+    parsed: dict[str, Any] = {}
+    if raw:
+        start = raw.find("{")
+        end = raw.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                candidate = json.loads(raw[start : end + 1])
+                if isinstance(candidate, dict):
+                    parsed = candidate
+            except json.JSONDecodeError:
+                parsed = {}
+
+    title = re.sub(r"\s+", " ", str(parsed.get("title", ""))).strip() or (
+        req.topic.strip() or req.filename
+    )
+    overview = re.sub(r"\s+", " ", str(parsed.get("overview", ""))).strip()
+
+    sections = []
+    for item in parsed.get("sections") or []:
+        if not isinstance(item, dict):
+            continue
+        heading = re.sub(r"\s+", " ", str(item.get("heading", ""))).strip()
+        explanation = re.sub(r"\s+", " ", str(item.get("explanation", ""))).strip()
+        example_or_syntax = str(item.get("example_or_syntax", "")).strip()
+        if not heading or not explanation:
+            continue
+        page_num = _match_best_page(
+            f"{heading} {explanation} {example_or_syntax}",
+            chunks,
+            item.get("page_number"),
+        )
+        sections.append(
+            {
+                "heading": heading,
+                "explanation": explanation,
+                "example_or_syntax": example_or_syntax,
+                "page": page_num,
+            }
+        )
+
+    key_points = []
+    for item in parsed.get("key_points") or []:
+        if not isinstance(item, dict):
+            continue
+        point_text = re.sub(r"\s+", " ", str(item.get("point", ""))).strip()
+        if not point_text:
+            continue
+        page_num = _match_best_page(point_text, chunks, item.get("page_number"))
+        key_points.append({"point": point_text, "page": page_num})
+
+    definitions = []
+    for item in parsed.get("definitions_and_examples") or []:
+        if not isinstance(item, dict):
+            continue
+        term = re.sub(r"\s+", " ", str(item.get("term", ""))).strip()
+        explanation = re.sub(r"\s+", " ", str(item.get("explanation", ""))).strip()
+        if not term or not explanation:
+            continue
+        page_num = _match_best_page(f"{term} {explanation}", chunks, item.get("page_number"))
+        definitions.append({"term": term, "explanation": explanation, "page": page_num})
+
+    if not overview and not key_points and not sections:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not generate a valid summary from this section. Try specifying a chapter or topic.",
+        )
+
+    pages_used = sorted(
+        {
+            *(sec["page"] for sec in sections),
+            *(kp["page"] for kp in key_points),
+            *(d["page"] for d in definitions),
+            *(int(c["page_number"]) for c in chunks[:2]),
+        }
+    )
+    return {
+        "title": title,
+        "summaryType": summary_type,
+        "overview": overview,
+        "sections": sections,
+        "key_points": key_points,
+        "definitions_and_examples": definitions,
+        "pages": pages_used,
+        "source_reference": f"{req.filename} (Pages {', '.join(map(str, pages_used))})",
+        "notice": f"Generated {summary_type.replace('_', ' ')} grounded in pages {', '.join(map(str, pages_used))}.",
+        "sources": [{"filename": req.filename, "pages": pages_used}],
+    }
