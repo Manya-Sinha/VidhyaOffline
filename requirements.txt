@@ -9,12 +9,14 @@ aiofiles
 pymupdf
 pillow
 pytesseract
+rapidocr-onnxruntime
 sentence-transformers
 lancedb
 pyarrow
 faster-whisper
 sherpa-onnx
 pyttsx3
+piper-tts
 numpy
 scipy
 python-dotenv

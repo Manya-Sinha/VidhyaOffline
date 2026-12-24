@@ -53,6 +53,8 @@ class IndexedDocument(SQLModel, table=True):
     file_hash: str
     page_count: int = 0
     chunk_count: int = 0
+    embedding_model: str = ""
+    ocr_pages: int = 0
     status: str = "ready"
     error_message: str = ""
     indexed_at: str = Field(default_factory=utc_now_iso)
@@ -79,11 +81,17 @@ class RecentQuizQuestion(SQLModel, table=True):
 def init_db() -> None:
     SQLModel.metadata.create_all(engine)
     with engine.begin() as conn:
-        cols = {row[1] for row in conn.execute(text("PRAGMA table_info(quizattempt)")).fetchall()}
-        if "topic" not in cols:
+        qa_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(quizattempt)")).fetchall()}
+        if "topic" not in qa_cols:
             conn.execute(text("ALTER TABLE quizattempt ADD COLUMN topic TEXT DEFAULT ''"))
-        if "quiz_json" not in cols:
+        if "quiz_json" not in qa_cols:
             conn.execute(text("ALTER TABLE quizattempt ADD COLUMN quiz_json TEXT DEFAULT ''"))
+
+        doc_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(indexeddocument)")).fetchall()}
+        if "embedding_model" not in doc_cols:
+            conn.execute(text("ALTER TABLE indexeddocument ADD COLUMN embedding_model TEXT DEFAULT ''"))
+        if "ocr_pages" not in doc_cols:
+            conn.execute(text("ALTER TABLE indexeddocument ADD COLUMN ocr_pages INTEGER DEFAULT 0"))
 
 
 def get_session() -> Session:

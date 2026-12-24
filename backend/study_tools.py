@@ -106,24 +106,69 @@ def _match_best_page(text: str, chunks: list[dict[str, Any]], hinted_page: Any =
     return best_page
 
 
-def _extract_json_list_or_field(raw: str, field_name: str) -> list[Any] | None:
+def _has_devanagari(tokens: set[str]) -> bool:
+    return any("\u0900" <= ch <= "\u097f" for tok in tokens for ch in tok)
+
+
+def _has_latin(tokens: set[str]) -> bool:
+    return any("a" <= ch <= "z" for tok in tokens for ch in tok)
+
+
+def _is_grounded_in_chunks(text: str, chunks: list[dict[str, Any]], min_ratio: float = 0.15) -> bool:
+    """Verify generated study items share real vocabulary with retrieved textbook chunks (same script)."""
+    item_tokens = _tokenize_keywords(text)
+    if not item_tokens or not chunks:
+        return True
+    corpus_tokens: set[str] = set()
+    for c in chunks:
+        corpus_tokens.update(_tokenize_keywords(c["text"]))
+    if not corpus_tokens:
+        return True
+    # Cross-lingual generation (e.g. Hindi questions from an English textbook) shares few verbatim tokens.
+    if _has_devanagari(item_tokens) and not _has_devanagari(corpus_tokens) and not _has_latin(item_tokens):
+        return True
+    if _has_latin(item_tokens) and not _has_latin(corpus_tokens) and not _has_devanagari(item_tokens):
+        return True
+    overlap = len(item_tokens & corpus_tokens)
+    return overlap >= 1 and (overlap / max(1, len(item_tokens))) >= min_ratio
+
+
+def _loads_lenient_json(snippet: str) -> Any:
+    try:
+        return json.loads(snippet)
+    except json.JSONDecodeError:
+        fixed = re.sub(r",\s*([}\]])", r"\1", snippet)
+        return json.loads(fixed)
+
+
+def _parse_json_dict(raw: str) -> dict[str, Any] | None:
     if not raw:
         return None
-    obj_start = raw.find("{")
-    obj_end = raw.rfind("}")
-    if obj_start >= 0 and obj_end > obj_start:
-        try:
-            obj = json.loads(raw[obj_start : obj_end + 1])
-            if isinstance(obj, dict) and isinstance(obj.get(field_name), list):
-                return obj[field_name]
-        except json.JSONDecodeError:
-            pass
-    start = raw.find("[")
-    end = raw.rfind("]")
+    cleaned = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", raw.strip(), flags=re.IGNORECASE)
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
     if start < 0 or end <= start:
         return None
     try:
-        parsed = json.loads(raw[start : end + 1])
+        parsed = _loads_lenient_json(cleaned[start : end + 1])
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def _extract_json_list_or_field(raw: str, field_name: str) -> list[Any] | None:
+    if not raw:
+        return None
+    obj = _parse_json_dict(raw)
+    if obj is not None and isinstance(obj.get(field_name), list):
+        return obj[field_name]
+    cleaned = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", raw.strip(), flags=re.IGNORECASE)
+    start = cleaned.find("[")
+    end = cleaned.rfind("]")
+    if start < 0 or end <= start:
+        return None
+    try:
+        parsed = _loads_lenient_json(cleaned[start : end + 1])
         return parsed if isinstance(parsed, list) else None
     except json.JSONDecodeError:
         return None
@@ -168,6 +213,7 @@ async def generate_flashcards(req: StudyGenerateRequest):
             topic=req.topic,
             max_chunks=min(8, max(5, req.count)),
             max_chars=6000,
+            randomize_sampling=not bool(req.topic.strip()),
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -193,9 +239,10 @@ async def generate_flashcards(req: StudyGenerateRequest):
     )
 
     seen_fronts: set[str] = set()
+    seen_token_sets: list[set[str]] = []
     cards: list[dict[str, Any]] = []
 
-    for attempt in range(2):
+    for attempt in range(3):
         needed = req.count - len(cards)
         if needed <= 0:
             break
@@ -227,10 +274,11 @@ async def generate_flashcards(req: StudyGenerateRequest):
             avoid_lines = "\n".join(f"- {c['front']}" for c in cards)
             avoid_block = f"\nDo NOT repeat these cards:\n{avoid_lines}\n"
 
+        retry_hint = " CRITICAL: Previous output was invalid or ungrounded; emit strict JSON only and ground every card in the text." if attempt > 0 else ""
         user_prompt = (
             f"Create exactly {ask_count} distinct revision flashcards from '{req.filename}'"
             + (f" focusing on '{req.topic}'" if req.topic.strip() else "")
-            + f". {_grade_short_reminder(prof.grade)}{avoid_block}\n"
+            + f". {_grade_short_reminder(prof.grade)}{retry_hint}{avoid_block}\n"
             + 'Return JSON: {"cards":[{"front":"...","back":"...","card_type":"Definition|Concept|Fact|Relationship","page_number":1}]}.\n\n'
             + context_text
         )
@@ -238,6 +286,7 @@ async def generate_flashcards(req: StudyGenerateRequest):
         try:
             raw = await call_ollama_chat(
                 [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+                model=prof.model,
                 response_format=schema,
                 num_predict=min(1800, 350 + ask_count * 240),
                 temperature=0.3 if attempt == 0 else 0.5,
@@ -258,10 +307,16 @@ async def generate_flashcards(req: StudyGenerateRequest):
             card_type = str(item.get("card_type", "Concept")).strip() or "Concept"
             if _is_bad_flashcard_text(front, back):
                 continue
+            if language.lower() == "english" and not _is_grounded_in_chunks(f"{front} {back}", chunks, min_ratio=0.14):
+                continue
             front_key = re.sub(r"[^a-z0-9\u0900-\u0dff]+", "", front.lower())
             if not front_key or front_key in seen_fronts:
                 continue
+            front_tokens = _tokenize_keywords(front)
+            if _is_too_similar(front_tokens, seen_token_sets, threshold=0.72):
+                continue
             seen_fronts.add(front_key)
+            seen_token_sets.append(front_tokens)
             page_num = _match_best_page(f"{front} {back}", chunks, item.get("page_number"))
             cards.append(
                 {
@@ -310,7 +365,7 @@ def _load_recent_quiz_questions(filename: str) -> list[str]:
             select(RecentQuizQuestion)
             .where(RecentQuizQuestion.filename == filename)
             .order_by(RecentQuizQuestion.id.desc())
-            .limit(10)
+            .limit(15)
         ).all()
     return [r.question_text for r in rows]
 
@@ -336,8 +391,8 @@ def _save_recent_quiz_questions(filename: str, topic: str, questions: list[str])
             .where(RecentQuizQuestion.filename == filename)
             .order_by(RecentQuizQuestion.id.desc())
         ).all()
-        if len(all_rows) > 30:
-            stale_ids = [r.id for r in all_rows[30:] if r.id is not None]
+        if len(all_rows) > 40:
+            stale_ids = [r.id for r in all_rows[40:] if r.id is not None]
             if stale_ids:
                 session.exec(
                     delete(RecentQuizQuestion).where(RecentQuizQuestion.id.in_(stale_ids))
@@ -353,6 +408,7 @@ def _parse_quiz_candidates(
     excluded_token_sets: list[set[str]],
     max_needed: int,
     existing_count: int,
+    check_grounding: bool = True,
 ) -> list[dict[str, Any]]:
     parsed = _extract_json_list_or_field(raw, "questions") or []
     accepted: list[dict[str, Any]] = []
@@ -385,10 +441,13 @@ def _parse_quiz_candidates(
         if len(all_lower) != 4:
             continue
 
-        q_tokens = _tokenize_keywords(q_text)
-        if _is_too_similar(q_tokens, excluded_token_sets, threshold=0.78):
+        if check_grounding and not _is_grounded_in_chunks(f"{q_text} {correct_answer} {explanation}", chunks, min_ratio=0.14):
             continue
-        if _is_too_similar(q_tokens, seen_token_sets, threshold=0.75):
+
+        q_tokens = _tokenize_keywords(q_text)
+        if _is_too_similar(q_tokens, excluded_token_sets, threshold=0.72):
+            continue
+        if _is_too_similar(q_tokens, seen_token_sets, threshold=0.70):
             continue
         seen_token_sets.append(q_tokens)
 
@@ -446,7 +505,7 @@ async def generate_quiz(req: StudyGenerateRequest):
         if cleaned and cleaned.lower() not in seen_excl:
             seen_excl.add(cleaned.lower())
             combined_excluded.append(cleaned)
-    excluded_prompt_list = combined_excluded[:10]
+    excluded_prompt_list = combined_excluded[:12]
     excluded_token_sets = [_tokenize_keywords(q) for q in combined_excluded]
 
     context_text = _format_context(chunks)
@@ -481,7 +540,7 @@ async def generate_quiz(req: StudyGenerateRequest):
         avoid_items = excluded_prompt_list + [q["question"] for q in questions]
         avoid_block = ""
         if avoid_items:
-            avoid_lines = "\n".join(f"- {q}" for q in avoid_items[:10])
+            avoid_lines = "\n".join(f"- {q}" for q in avoid_items[:12])
             avoid_block = f"\nAvoid repeating:\n{avoid_lines}\n"
 
         topic_instruction = f" specifically on '{topic_clean}'" if topic_clean else ""
@@ -514,9 +573,10 @@ async def generate_quiz(req: StudyGenerateRequest):
             "required": ["questions"],
             "additionalProperties": False,
         }
+        retry_hint = " CRITICAL: Ensure strict valid JSON matching the schema and avoid any previously rejected questions." if attempt > 0 else ""
         user_prompt = (
             f"Create exactly {request_count} fresh MCQs from '{req.filename}'{topic_instruction}. "
-            f"{_grade_short_reminder(prof.grade)}{avoid_block}"
+            f"{_grade_short_reminder(prof.grade)}{retry_hint}{avoid_block}"
             + '\nReturn JSON: {"questions":[{"question":"...","correct_answer":"...","wrong_options":["...","...","..."],"explanation":"...","page_number":1}]}.\n\n'
             + context_text
         )
@@ -524,6 +584,7 @@ async def generate_quiz(req: StudyGenerateRequest):
         try:
             raw = await call_ollama_chat(
                 [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+                model=prof.model,
                 response_format=schema,
                 num_predict=min(1900, 300 + request_count * 220),
                 temperature=0.45 if attempt == 0 else 0.65,
@@ -543,6 +604,7 @@ async def generate_quiz(req: StudyGenerateRequest):
             excluded_token_sets=excluded_token_sets,
             max_needed=needed,
             existing_count=len(questions),
+            check_grounding=(language.lower() == "english"),
         )
         questions.extend(batch)
 
@@ -605,15 +667,6 @@ async def generate_summary(req: StudyGenerateRequest):
         ]
     )
 
-    user_prompt = (
-        f"Create detailed study notes summarizing '{req.filename}'"
-        + (f" focusing on '{req.topic}'" if req.topic.strip() else "")
-        + f". {_grade_short_reminder(prof.grade)}\n"
-        + 'Schema: {"title":"...","overview":"...","sections":[{"heading":"...","explanation":"...","example_or_syntax":"...","page_number":1}],"key_points":[{"point":"...","page_number":1}],"definitions_and_examples":[{"term":"...","explanation":"...","page_number":1}]}.\n'
-        + "Include 4-5 rich sections (preserving exact SQL syntax, commands, or concrete examples in example_or_syntax when present in the text), 5-6 key_points, and 4-6 definitions_and_examples.\n\n"
-        + context_text
-    )
-
     schema = {
         "type": "object",
         "properties": {
@@ -663,78 +716,95 @@ async def generate_summary(req: StudyGenerateRequest):
         "additionalProperties": False,
     }
 
-    try:
-        raw = await call_ollama_chat(
-            [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
-            response_format=schema,
-            num_predict=1350,
-            temperature=0.25,
-            repeat_penalty=1.12,
-            num_ctx=4096,
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"Local AI service error: {exc}") from exc
+    title = req.topic.strip() or req.filename
+    overview = ""
+    sections: list[dict[str, Any]] = []
+    key_points: list[dict[str, Any]] = []
+    definitions: list[dict[str, Any]] = []
 
-    parsed: dict[str, Any] = {}
-    if raw:
-        start = raw.find("{")
-        end = raw.rfind("}")
-        if start >= 0 and end > start:
-            try:
-                candidate = json.loads(raw[start : end + 1])
-                if isinstance(candidate, dict):
-                    parsed = candidate
-            except json.JSONDecodeError:
-                parsed = {}
-
-    title = re.sub(r"\s+", " ", str(parsed.get("title", ""))).strip() or (
-        req.topic.strip() or req.filename
-    )
-    overview = re.sub(r"\s+", " ", str(parsed.get("overview", ""))).strip()
-
-    sections = []
-    for item in parsed.get("sections") or []:
-        if not isinstance(item, dict):
-            continue
-        heading = re.sub(r"\s+", " ", str(item.get("heading", ""))).strip()
-        explanation = re.sub(r"\s+", " ", str(item.get("explanation", ""))).strip()
-        example_or_syntax = str(item.get("example_or_syntax", "")).strip()
-        if not heading or not explanation:
-            continue
-        page_num = _match_best_page(
-            f"{heading} {explanation} {example_or_syntax}",
-            chunks,
-            item.get("page_number"),
-        )
-        sections.append(
-            {
-                "heading": heading,
-                "explanation": explanation,
-                "example_or_syntax": example_or_syntax,
-                "page": page_num,
-            }
+    for attempt in range(2):
+        retry_hint = " CRITICAL: Return valid JSON matching every required schema field." if attempt > 0 else ""
+        user_prompt = (
+            f"Create detailed study notes summarizing '{req.filename}'"
+            + (f" focusing on '{req.topic}'" if req.topic.strip() else "")
+            + f". {_grade_short_reminder(prof.grade)}{retry_hint}\n"
+            + 'Schema: {"title":"...","overview":"...","sections":[{"heading":"...","explanation":"...","example_or_syntax":"...","page_number":1}],"key_points":[{"point":"...","page_number":1}],"definitions_and_examples":[{"term":"...","explanation":"...","page_number":1}]}.\n'
+            + "Include 4-5 rich sections (preserving exact SQL syntax, commands, or concrete examples in example_or_syntax when present in the text), 5-6 key_points, and 4-6 definitions_and_examples.\n\n"
+            + context_text
         )
 
-    key_points = []
-    for item in parsed.get("key_points") or []:
-        if not isinstance(item, dict):
-            continue
-        point_text = re.sub(r"\s+", " ", str(item.get("point", ""))).strip()
-        if not point_text:
-            continue
-        page_num = _match_best_page(point_text, chunks, item.get("page_number"))
-        key_points.append({"point": point_text, "page": page_num})
+        try:
+            raw = await call_ollama_chat(
+                [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+                model=prof.model,
+                response_format=schema,
+                num_predict=1350,
+                temperature=0.25 if attempt == 0 else 0.4,
+                repeat_penalty=1.12,
+                num_ctx=4096,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Local AI service error: {exc}") from exc
 
-    definitions = []
-    for item in parsed.get("definitions_and_examples") or []:
-        if not isinstance(item, dict):
+        parsed = _parse_json_dict(raw)
+        if not parsed:
             continue
-        term = re.sub(r"\s+", " ", str(item.get("term", ""))).strip()
-        explanation = re.sub(r"\s+", " ", str(item.get("explanation", ""))).strip()
-        if not term or not explanation:
-            continue
-        page_num = _match_best_page(f"{term} {explanation}", chunks, item.get("page_number"))
-        definitions.append({"term": term, "explanation": explanation, "page": page_num})
+
+        title = re.sub(r"\s+", " ", str(parsed.get("title", ""))).strip() or (req.topic.strip() or req.filename)
+        overview = re.sub(r"\s+", " ", str(parsed.get("overview", ""))).strip()
+
+        sections = []
+        seen_headings: set[str] = set()
+        for item in parsed.get("sections") or []:
+            if not isinstance(item, dict):
+                continue
+            heading = re.sub(r"\s+", " ", str(item.get("heading", ""))).strip()
+            explanation = re.sub(r"\s+", " ", str(item.get("explanation", ""))).strip()
+            example_or_syntax = str(item.get("example_or_syntax", "")).strip()
+            if not heading or not explanation or heading.lower() in seen_headings:
+                continue
+            seen_headings.add(heading.lower())
+            page_num = _match_best_page(
+                f"{heading} {explanation} {example_or_syntax}",
+                chunks,
+                item.get("page_number"),
+            )
+            sections.append(
+                {
+                    "heading": heading,
+                    "explanation": explanation,
+                    "example_or_syntax": example_or_syntax,
+                    "page": page_num,
+                }
+            )
+
+        key_points = []
+        seen_kps: set[str] = set()
+        for item in parsed.get("key_points") or []:
+            if not isinstance(item, dict):
+                continue
+            point_text = re.sub(r"\s+", " ", str(item.get("point", ""))).strip()
+            if not point_text or point_text.lower() in seen_kps:
+                continue
+            seen_kps.add(point_text.lower())
+            page_num = _match_best_page(point_text, chunks, item.get("page_number"))
+            key_points.append({"point": point_text, "page": page_num})
+
+        definitions = []
+        seen_defs: set[str] = set()
+        for item in parsed.get("definitions_and_examples") or []:
+            if not isinstance(item, dict):
+                continue
+            term = re.sub(r"\s+", " ", str(item.get("term", ""))).strip()
+            explanation = re.sub(r"\s+", " ", str(item.get("explanation", ""))).strip()
+            if not term or not explanation or term.lower() in seen_defs:
+                continue
+            seen_defs.add(term.lower())
+            page_num = _match_best_page(f"{term} {explanation}", chunks, item.get("page_number"))
+            definitions.append({"term": term, "explanation": explanation, "page": page_num})
+
+        if overview or key_points or sections:
+            break
 
     if not overview and not key_points and not sections:
         raise HTTPException(

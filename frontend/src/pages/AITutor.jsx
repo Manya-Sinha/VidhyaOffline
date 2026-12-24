@@ -39,12 +39,20 @@ function formatUniqueSources(sources) {
   const byBook = new Map();
   for (const src of sources) {
     if (!src?.filename) continue;
-    if (!byBook.has(src.filename)) byBook.set(src.filename, new Set());
-    if (src.page) byBook.get(src.filename).add(src.page);
+    if (!byBook.has(src.filename)) byBook.set(src.filename, []);
+    const list = byBook.get(src.filename);
+    const existing = list.find((item) => item.page === (src.page || 0));
+    if (!existing) {
+      list.push({
+        page: src.page || 0,
+        snippet: src.snippet || '',
+        score: src.score,
+      });
+    }
   }
-  return Array.from(byBook.entries()).map(([filename, pagesSet]) => ({
+  return Array.from(byBook.entries()).map(([filename, entries]) => ({
     filename,
-    pages: Array.from(pagesSet).sort((a, b) => a - b),
+    entries: entries.sort((a, b) => a.page - b.page),
   }));
 }
 
@@ -58,6 +66,7 @@ function AITutor() {
     tutorError,
     setTutorField,
     sendTutorMessage,
+    stopTutorStream,
     clearTutorChat,
     saveCurrentMaterial,
   } = useStudy();
@@ -78,6 +87,7 @@ function AITutor() {
   const [voiceError, setVoiceError] = useState('');
   const [speechCaps, setSpeechCaps] = useState(null);
   const [speakingIndex, setSpeakingIndex] = useState(null);
+  const [expandedCitation, setExpandedCitation] = useState(null);
   const mediaRecorderRef = useRef(null);
   const streamRef = useRef(null);
   const chunksRef = useRef([]);
@@ -135,7 +145,6 @@ function AITutor() {
       if (isFinalizingRecording) return;
       setIsFinalizingRecording(true);
       setVoiceStatus('Finishing last word…');
-      // Capture trailing ~280ms so clicking Stop does not clip the final syllable.
       stopDelayTimerRef.current = setTimeout(() => {
         try {
           if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
@@ -226,7 +235,6 @@ function AITutor() {
         }
       };
 
-      // Use a short timeslice so chunks flush continuously and endings are preserved.
       recorder.start(250);
       setIsRecording(true);
       setVoiceEngineTag('');
@@ -357,7 +365,10 @@ function AITutor() {
   return (
     <div className="page">
       <header className="page-header">
-        <p className="eyebrow">Learn by asking · Class {profile.grade} · {profile.language}</p>
+        <p className="eyebrow">
+          Learn by asking · Class {profile.grade} · {profile.language}
+          {profile.model ? ` · ${profile.model}` : ''}
+        </p>
         <div className="page-header-row">
           <div>
             <h1>AI Tutor</h1>
@@ -479,6 +490,7 @@ function AITutor() {
           {messages.map((entry, index) => {
             const groupedSources = formatUniqueSources(entry.sources);
             const isTextbookReply = entry.mode === 'textbook';
+            const isThinking = entry.isStreaming && !entry.content;
             return (
               <div className={`chat-message ${entry.role}`} key={`${entry.role}-${index}`}>
                 <div className="chat-message-meta">
@@ -488,7 +500,7 @@ function AITutor() {
                       {isTextbookReply ? 'Textbook' : 'General'}
                     </span>
                   )}
-                  {entry.role === 'assistant' && ttsSupportedForLang && (
+                  {entry.role === 'assistant' && !entry.isStreaming && entry.content && ttsSupportedForLang && (
                     <button
                       type="button"
                       className="listen-button"
@@ -499,26 +511,46 @@ function AITutor() {
                     </button>
                   )}
                 </div>
-                <div className="chat-message-body">{entry.content}</div>
+                <div className="chat-message-body">
+                  {isThinking
+                    ? (isTextbookReply
+                      ? 'Searching your textbook and starting reply…'
+                      : 'Thinking…')
+                    : entry.content}
+                  {entry.isStreaming && entry.content && <span className="stream-cursor" aria-hidden="true">▍</span>}
+                </div>
                 {entry.role === 'assistant' && groupedSources.length > 0 && (
                   <div className="source-refs" aria-label="Textbook references">
-                    {groupedSources.map((src) => (
-                      <span className="source-chip" key={src.filename}>
-                        {src.filename} · {src.pages.length === 1 ? `Page ${src.pages[0]}` : `Pages ${src.pages.join(', ')}`}
-                      </span>
-                    ))}
+                    {groupedSources.map((src) =>
+                      src.entries.map((refItem) => {
+                        const citeKey = `${index}:${src.filename}:${refItem.page}`;
+                        const isOpen = expandedCitation === citeKey;
+                        return (
+                          <div className="source-chip-group" key={citeKey}>
+                            <button
+                              type="button"
+                              className={`source-chip source-chip-button ${isOpen ? 'is-open' : ''}`}
+                              aria-expanded={isOpen}
+                              onClick={() => setExpandedCitation(isOpen ? null : citeKey)}
+                              title="Click to inspect cited textbook excerpt"
+                            >
+                              {src.filename} · Page {refItem.page}
+                            </button>
+                            {isOpen && refItem.snippet && (
+                              <div className="source-snippet-popover">
+                                <strong>{src.filename} (Page {refItem.page}):</strong>
+                                <p>{refItem.snippet}…</p>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
                   </div>
                 )}
               </div>
             );
           })}
-          {isSendingTutor && (
-            <p className="chat-status" role="status">
-              {mode === 'textbook'
-                ? 'Searching your textbook and preparing an answer…'
-                : 'Thinking through your question…'}
-            </p>
-          )}
           <div ref={messagesEndRef} />
         </div>
         {tutorError && <p className="error-message" role="alert">{tutorError}</p>}
@@ -632,13 +664,23 @@ function AITutor() {
                     ? 'Transcribing…'
                     : '🎤 Speak'}
             </button>
-            <button
-              className="button"
-              type="submit"
-              disabled={isSendingTutor || isRecording || isTranscribing || !draft.trim() || (mode === 'textbook' && documents.length === 0)}
-            >
-              {isSendingTutor ? 'Sending…' : 'Send'}
-            </button>
+            {isSendingTutor ? (
+              <button
+                className="button button-danger"
+                type="button"
+                onClick={stopTutorStream}
+              >
+                ■ Stop AI
+              </button>
+            ) : (
+              <button
+                className="button"
+                type="submit"
+                disabled={isRecording || isTranscribing || !draft.trim() || (mode === 'textbook' && documents.length === 0)}
+              >
+                Send
+              </button>
+            )}
           </div>
         </form>
         <p className="privacy-note">All retrieval and AI answers run locally offline on this computer.</p>

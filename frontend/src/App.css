@@ -1373,6 +1373,12 @@ textarea:focus-visible {
   margin-top: 10px;
 }
 
+.source-chip-group {
+  display: grid;
+  gap: 6px;
+  max-width: 100%;
+}
+
 .source-chip {
   padding: 4px 9px;
   border: 1px solid var(--line);
@@ -1381,6 +1387,45 @@ textarea:focus-visible {
   background: var(--surface);
   font-size: 10px;
   font-weight: 650;
+}
+
+.source-chip-button {
+  cursor: pointer;
+  text-align: left;
+}
+
+.source-chip-button.is-open,
+.source-chip-button:hover {
+  border-color: var(--brand);
+  background: var(--brand-light);
+}
+
+.source-snippet-popover {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.source-snippet-popover p {
+  margin: 4px 0 0;
+  color: var(--muted);
+}
+
+.stream-cursor {
+  display: inline-block;
+  margin-left: 2px;
+  color: var(--brand);
+  animation: blink-cursor 1s steps(2, start) infinite;
+}
+
+@keyframes blink-cursor {
+  to {
+    visibility: hidden;
+  }
 }
 
 .flashcard-source {

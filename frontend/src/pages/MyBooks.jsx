@@ -16,7 +16,8 @@ function formatIndexStatus(book) {
     return ` · ${prog?.message || 'Indexing in background…'}`;
   }
   if (book.indexed) {
-    return ` · Indexed (${book.pageCount} pages, ${book.chunkCount} chunks)`;
+    const ocrNote = book.ocrPages > 0 ? `, ${book.ocrPages} OCR` : '';
+    return ` · Indexed (${book.pageCount} pages, ${book.chunkCount} chunks${ocrNote})`;
   }
   if (book.indexStatus === 'error') {
     return ` · Index error: ${book.indexError}`;
@@ -103,7 +104,7 @@ function MyBooks() {
       <header className="page-header">
         <p className="eyebrow">Your library</p>
         <h1>My Books</h1>
-        <p>Keep your PDF textbooks here. Study tools can read selectable text from these books.</p>
+        <p>Keep your PDF textbooks here. Both selectable-text PDFs and scanned Hindi/English PDFs are indexed offline.</p>
       </header>
 
       <div className="tool-layout">

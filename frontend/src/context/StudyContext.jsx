@@ -7,7 +7,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { askAi, generateStudyEndpoint } from '../api/ai';
+import { askAi, generateStudyEndpoint, streamAiChat } from '../api/ai';
 import { getDocuments, getDocumentText } from '../api/documents';
 import {
   clearAllMaterials,
@@ -54,6 +54,7 @@ function createInitialPersistedData() {
       language: savedProfile.language || getLanguagePreference(),
       learningStyle: savedProfile.learningStyle || 'balanced',
       customPreferences: typeof savedProfile.customPreferences === 'string' ? savedProfile.customPreferences : '',
+      model: typeof savedProfile.model === 'string' ? savedProfile.model : '',
       updatedAt: savedProfile.updatedAt || null,
     },
     tools: {
@@ -96,6 +97,7 @@ function createInitialPersistedData() {
       selectedFilename: saved.tutor?.selectedFilename || '',
       messages: Array.isArray(saved.tutor?.messages) ? saved.tutor.messages : [],
       draft: typeof saved.tutor?.draft === 'string' ? saved.tutor.draft : '',
+      updatedAt: saved.tutor?.updatedAt || null,
     },
   };
 }
@@ -148,8 +150,27 @@ export function StudyProvider({ children }) {
   const [savedMaterials, setSavedMaterials] = useState([]);
   const [isLoadingMaterials, setIsLoadingMaterials] = useState(true);
 
+  const tutorAbortRef = useRef(null);
+  const tutorStreamedTextRef = useRef('');
+  const tutorStreamedSourcesRef = useRef([]);
+  const tutorRef = useRef(tutor);
+  const toolsRef = useRef(tools);
+  const skipNextLocalWriteRef = useRef(false);
+
+  useEffect(() => {
+    tutorRef.current = tutor;
+  }, [tutor]);
+
+  useEffect(() => {
+    toolsRef.current = tools;
+  }, [tools]);
+
   // Debounce mirroring persisted slices into localStorage so typing stays responsive.
   useEffect(() => {
+    if (skipNextLocalWriteRef.current) {
+      skipNextLocalWriteRef.current = false;
+      return undefined;
+    }
     const timer = setTimeout(() => {
       writeLocalStudyState({
         profile,
@@ -185,7 +206,9 @@ export function StudyProvider({ children }) {
       return changed ? next : prev;
     });
     setTutor((prev) => {
-      const valid = prev.selectedFilename && books.some((book) => book.filename === prev.selectedFilename);
+      const valid = prev.selectedFilename && (
+        prev.selectedFilename === 'all' || books.some((book) => book.filename === prev.selectedFilename)
+      );
       if (valid || prev.selectedFilename === firstFilename) return prev;
       return { ...prev, selectedFilename: firstFilename };
     });
@@ -280,10 +303,10 @@ export function StudyProvider({ children }) {
         const remoteTutorEntry = remoteStates.tutor;
         if (remoteTutorEntry?.data) {
           setTutor((prev) => {
-            const localCount = prev.messages?.length || 0;
-            const remoteCount = remoteTutorEntry.data.messages?.length || 0;
-            if (localCount === 0 && remoteCount > 0) {
-              return { ...prev, ...remoteTutorEntry.data };
+            const remoteTs = remoteTutorEntry.updatedAt || '';
+            const localTs = prev.updatedAt || '';
+            if (!localTs || remoteTs > localTs) {
+              return { ...prev, ...remoteTutorEntry.data, updatedAt: remoteTs };
             }
             return prev;
           });
@@ -328,27 +351,26 @@ export function StudyProvider({ children }) {
 
   const clearToolResult = useCallback(async (toolKey) => {
     const updatedAt = new Date().toISOString();
-    setTools((prev) => {
-      const updated = {
-        ...prev[toolKey],
-        viewMode: 'form',
-        result: null,
-        sourceNote: '',
-        generatedFrom: '',
-        error: '',
-        updatedAt,
-      };
-      syncKeyToBackend(
-        toolKey,
-        toolKey === 'quiz'
-          ? { tool: updated, quizUi: { quizId: '', answers: {}, submitted: false, score: null } }
-          : toolKey === 'flashcards'
-            ? { tool: updated, flashcardUi: { index: 0, showAnswer: false } }
-            : { tool: updated },
-        updatedAt
-      );
-      return { ...prev, [toolKey]: updated };
-    });
+    const current = toolsRef.current[toolKey];
+    const updated = {
+      ...current,
+      viewMode: 'form',
+      result: null,
+      sourceNote: '',
+      generatedFrom: '',
+      error: '',
+      updatedAt,
+    };
+    setTools((prev) => ({ ...prev, [toolKey]: updated }));
+    syncKeyToBackend(
+      toolKey,
+      toolKey === 'quiz'
+        ? { tool: updated, quizUi: { quizId: '', answers: {}, submitted: false, score: null } }
+        : toolKey === 'flashcards'
+          ? { tool: updated, flashcardUi: { index: 0, showAnswer: false } }
+          : { tool: updated },
+      updatedAt
+    );
 
     if (toolKey === 'quiz') {
       setQuizUi({ quizId: '', answers: {}, submitted: false, score: null, error: '' });
@@ -361,7 +383,7 @@ export function StudyProvider({ children }) {
     toolKey,
     { endpoint, promptBuilder, activity, activityKind, aiMode = 'general', parseResult }
   ) => {
-    const currentTool = tools[toolKey];
+    const currentTool = toolsRef.current[toolKey];
     const filename = currentTool?.selectedFilename;
     const count = currentTool?.count || 5;
     const topic = currentTool?.topic || '';
@@ -466,24 +488,31 @@ export function StudyProvider({ children }) {
     } finally {
       setGeneratingTools((prev) => ({ ...prev, [toolKey]: false }));
     }
-  }, [profile, syncKeyToBackend, tools]);
+  }, [profile, syncKeyToBackend]);
 
   const selectQuizAnswer = useCallback((questionIndex, optionIndex) => {
     setQuizUi((prev) => {
       if (prev.submitted) return prev;
-      const nextQuizUi = {
+      return {
         ...prev,
         answers: { ...prev.answers, [questionIndex]: optionIndex },
         error: '',
       };
-      const updatedAt = new Date().toISOString();
-      syncKeyToBackend('quiz', { tool: tools.quiz, quizUi: nextQuizUi }, updatedAt);
-      return nextQuizUi;
     });
-  }, [syncKeyToBackend, tools.quiz]);
+    const updatedAt = new Date().toISOString();
+    const currentUi = quizUi;
+    if (!currentUi.submitted) {
+      const nextUi = {
+        ...currentUi,
+        answers: { ...currentUi.answers, [questionIndex]: optionIndex },
+        error: '',
+      };
+      syncKeyToBackend('quiz', { tool: toolsRef.current.quiz, quizUi: nextUi }, updatedAt);
+    }
+  }, [quizUi, syncKeyToBackend]);
 
   const submitQuiz = useCallback(async () => {
-    const questions = tools.quiz?.result?.questions || [];
+    const questions = toolsRef.current.quiz?.result?.questions || [];
     if (!questions.length) return;
 
     if (questions.some((_, index) => quizUi.answers[index] === undefined)) {
@@ -503,12 +532,12 @@ export function StudyProvider({ children }) {
       error: '',
     };
     setQuizUi(nextQuizUi);
-    syncKeyToBackend('quiz', { tool: tools.quiz, quizUi: nextQuizUi }, updatedAt);
+    syncKeyToBackend('quiz', { tool: toolsRef.current.quiz, quizUi: nextQuizUi }, updatedAt);
 
     const attemptPayload = {
       quizId: quizUi.quizId || makeQuizId(),
-      filename: tools.quiz.generatedFrom || tools.quiz.selectedFilename || 'Unknown book',
-      topic: tools.quiz.topic || tools.quiz.result?.topic || '',
+      filename: toolsRef.current.quiz.generatedFrom || toolsRef.current.quiz.selectedFilename || 'Unknown book',
+      topic: toolsRef.current.quiz.topic || toolsRef.current.quiz.result?.topic || '',
       score,
       total: questions.length,
       answers: Object.fromEntries(
@@ -524,7 +553,7 @@ export function StudyProvider({ children }) {
     } catch {
       setQuizAttempts((prev) => mergeAttempts(prev, [{ ...attemptPayload, id: Date.now() }]));
     }
-  }, [quizUi, syncKeyToBackend, tools.quiz]);
+  }, [quizUi, syncKeyToBackend]);
 
   const retryQuiz = useCallback(() => {
     const updatedAt = new Date().toISOString();
@@ -536,8 +565,8 @@ export function StudyProvider({ children }) {
       error: '',
     };
     setQuizUi(nextQuizUi);
-    syncKeyToBackend('quiz', { tool: tools.quiz, quizUi: nextQuizUi }, updatedAt);
-  }, [quizUi.quizId, syncKeyToBackend, tools.quiz]);
+    syncKeyToBackend('quiz', { tool: toolsRef.current.quiz, quizUi: nextQuizUi }, updatedAt);
+  }, [quizUi.quizId, syncKeyToBackend]);
 
   const openQuizAttempt = useCallback((attempt) => {
     if (!attempt || !Array.isArray(attempt.questions) || !attempt.questions.length) return;
@@ -547,8 +576,8 @@ export function StudyProvider({ children }) {
       restoredAnswers[Number(k)] = v;
     }
     const updatedTool = {
-      ...tools.quiz,
-      selectedFilename: attempt.filename || tools.quiz.selectedFilename,
+      ...toolsRef.current.quiz,
+      selectedFilename: attempt.filename || toolsRef.current.quiz.selectedFilename,
       topic: attempt.topic || '',
       count: attempt.questions.length,
       viewMode: 'result',
@@ -557,7 +586,7 @@ export function StudyProvider({ children }) {
         topic: attempt.topic || '',
       },
       sourceNote: `Reviewing saved attempt from ${new Date(attempt.createdAt).toLocaleString()}.`,
-      generatedFrom: attempt.filename || tools.quiz.generatedFrom,
+      generatedFrom: attempt.filename || toolsRef.current.quiz.generatedFrom,
       error: '',
       updatedAt,
     };
@@ -571,89 +600,177 @@ export function StudyProvider({ children }) {
     setTools((prev) => ({ ...prev, quiz: updatedTool }));
     setQuizUi(nextQuizUi);
     syncKeyToBackend('quiz', { tool: updatedTool, quizUi: nextQuizUi }, updatedAt);
-  }, [syncKeyToBackend, tools.quiz]);
+  }, [syncKeyToBackend]);
 
   const updateFlashcardUi = useCallback((updater) => {
     setFlashcardUi((prev) => {
       const next = typeof updater === 'function' ? updater(prev) : { ...prev, ...updater };
-      const updatedAt = tools.flashcards?.updatedAt || new Date().toISOString();
-      syncKeyToBackend('flashcards', { tool: tools.flashcards, flashcardUi: next }, updatedAt);
+      const updatedAt = toolsRef.current.flashcards?.updatedAt || new Date().toISOString();
+      syncKeyToBackend('flashcards', { tool: toolsRef.current.flashcards, flashcardUi: next }, updatedAt);
       return next;
     });
-  }, [syncKeyToBackend, tools.flashcards]);
+  }, [syncKeyToBackend]);
 
   const setTutorField = useCallback((field, value) => {
+    const updatedAt = new Date().toISOString();
     setTutor((prev) => {
-      const next = { ...prev, [field]: value };
+      const next = { ...prev, [field]: value, updatedAt };
       if (field === 'mode' || field === 'selectedFilename') {
-        syncKeyToBackend('tutor', next, new Date().toISOString());
+        syncKeyToBackend('tutor', next, updatedAt);
       }
       return next;
     });
   }, [syncKeyToBackend]);
 
+  const stopTutorStream = useCallback(() => {
+    tutorAbortRef.current?.abort();
+  }, []);
+
   const sendTutorMessage = useCallback(async (rawQuestion) => {
-    const question = (rawQuestion ?? tutor.draft).trim();
+    const currentTutor = tutorRef.current;
+    const question = (rawQuestion ?? currentTutor.draft).trim();
     if (!question || isSendingTutor) return;
 
-    if (tutor.mode === 'textbook' && documents.length === 0) {
+    if (currentTutor.mode === 'textbook' && documents.length === 0) {
       setTutorError('Upload a PDF textbook in My Books before asking in Textbook mode.');
       return;
     }
 
-    const activeFilename = tutor.mode === 'textbook'
-      ? (tutor.selectedFilename || documents[0]?.filename || 'all')
+    const activeFilename = currentTutor.mode === 'textbook'
+      ? (currentTutor.selectedFilename || documents[0]?.filename || 'all')
       : null;
 
+    const priorHistory = (currentTutor.messages || [])
+      .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && m.content)
+      .slice(-6)
+      .map((m) => ({ role: m.role, content: m.content }));
+
+    const nowIso = new Date().toISOString();
     const userMsg = {
       role: 'user',
       content: question,
-      mode: tutor.mode,
+      mode: currentTutor.mode,
       filename: activeFilename,
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
     };
-    const optimisticMessages = [...tutor.messages, userMsg];
+    const placeholderAssistant = {
+      role: 'assistant',
+      content: '',
+      sources: [],
+      mode: currentTutor.mode,
+      filename: activeFilename,
+      isStreaming: true,
+      createdAt: nowIso,
+    };
+
+    const messagesWithUser = [...currentTutor.messages, userMsg];
     setTutor((prev) => ({
       ...prev,
-      messages: optimisticMessages,
+      messages: [...messagesWithUser, placeholderAssistant],
       draft: '',
+      updatedAt: nowIso,
     }));
     setTutorError('');
     setIsSendingTutor(true);
 
+    const controller = new AbortController();
+    tutorAbortRef.current = controller;
+    tutorStreamedTextRef.current = '';
+    tutorStreamedSourcesRef.current = [];
+
     try {
-      const aiResponse = await askAi(
-        question,
-        tutor.mode === 'textbook' ? `Textbook question (${activeFilename})` : 'AI Tutor question',
-        'question',
-        tutor.mode,
+      const aiResponse = await streamAiChat({
+        message: question,
+        activity: currentTutor.mode === 'textbook' ? `Textbook question (${activeFilename})` : 'AI Tutor question',
+        kind: 'question',
+        mode: currentTutor.mode,
         profile,
-        [],
-        activeFilename
-      );
+        context: priorHistory,
+        filename: activeFilename,
+        signal: controller.signal,
+        onSources: (sources) => {
+          tutorStreamedSourcesRef.current = sources;
+          setTutor((prev) => {
+            const nextMsgs = [...prev.messages];
+            const last = nextMsgs[nextMsgs.length - 1];
+            if (last?.isStreaming) {
+              nextMsgs[nextMsgs.length - 1] = { ...last, sources };
+            }
+            return { ...prev, messages: nextMsgs };
+          });
+        },
+        onDelta: (accumulated) => {
+          tutorStreamedTextRef.current = accumulated;
+          setTutor((prev) => {
+            const nextMsgs = [...prev.messages];
+            const last = nextMsgs[nextMsgs.length - 1];
+            if (last?.isStreaming) {
+              nextMsgs[nextMsgs.length - 1] = { ...last, content: accumulated };
+            }
+            return { ...prev, messages: nextMsgs };
+          });
+        },
+      });
+
+      const finishedAt = new Date().toISOString();
       const assistantMsg = {
         role: 'assistant',
         content: aiResponse.answer,
-        sources: aiResponse.sources || [],
-        mode: tutor.mode,
+        sources: aiResponse.sources || tutorStreamedSourcesRef.current || [],
+        mode: currentTutor.mode,
         filename: activeFilename,
-        createdAt: new Date().toISOString(),
+        createdAt: finishedAt,
       };
-      setTutor((prev) => {
-        const nextTutor = {
-          ...prev,
-          messages: [...prev.messages, assistantMsg],
-        };
-        syncKeyToBackend('tutor', nextTutor, assistantMsg.createdAt);
-        return nextTutor;
-      });
+      const finalMessages = [...messagesWithUser, assistantMsg];
+      const nextTutor = {
+        ...tutorRef.current,
+        messages: finalMessages,
+        draft: '',
+        updatedAt: finishedAt,
+      };
+      setTutor(nextTutor);
+      syncKeyToBackend('tutor', nextTutor, finishedAt);
     } catch (requestError) {
-      setTutorError(requestError.message);
-      syncKeyToBackend('tutor', { ...tutor, messages: optimisticMessages, draft: '' }, new Date().toISOString());
+      const finishedAt = new Date().toISOString();
+      if (requestError?.name === 'AbortError') {
+        const partial = tutorStreamedTextRef.current.trim();
+        const finalMessages = partial
+          ? [
+              ...messagesWithUser,
+              {
+                role: 'assistant',
+                content: `${partial}\n\n[Stopped]`,
+                sources: tutorStreamedSourcesRef.current || [],
+                mode: currentTutor.mode,
+                filename: activeFilename,
+                createdAt: finishedAt,
+              },
+            ]
+          : messagesWithUser;
+        const nextTutor = {
+          ...tutorRef.current,
+          messages: finalMessages,
+          draft: '',
+          updatedAt: finishedAt,
+        };
+        setTutor(nextTutor);
+        syncKeyToBackend('tutor', nextTutor, finishedAt);
+      } else {
+        const nextTutor = {
+          ...tutorRef.current,
+          messages: messagesWithUser,
+          draft: '',
+          updatedAt: finishedAt,
+        };
+        setTutor(nextTutor);
+        setTutorError(requestError.message);
+        syncKeyToBackend('tutor', nextTutor, finishedAt);
+      }
     } finally {
+      tutorAbortRef.current = null;
       setIsSendingTutor(false);
     }
-  }, [documents, isSendingTutor, profile, syncKeyToBackend, tutor]);
+  }, [documents, isSendingTutor, profile, syncKeyToBackend]);
 
   const updateProfile = useCallback((patch) => {
     setProfile((prev) => {
@@ -673,11 +790,9 @@ export function StudyProvider({ children }) {
 
   const clearTutorChat = useCallback(() => {
     const updatedAt = new Date().toISOString();
-    setTutor((prev) => {
-      const next = { ...prev, messages: [], draft: '' };
-      syncKeyToBackend('tutor', next, updatedAt);
-      return next;
-    });
+    const next = { ...tutorRef.current, messages: [], draft: '', updatedAt };
+    setTutor(next);
+    syncKeyToBackend('tutor', next, updatedAt);
     setTutorError('');
   }, [syncKeyToBackend]);
 
@@ -696,19 +811,18 @@ export function StudyProvider({ children }) {
     const updatedAt = new Date().toISOString();
     if (material.kind === 'tutor') {
       const msgs = Array.isArray(material.data?.messages) ? material.data.messages : [];
-      setTutor((prev) => {
-        const next = {
-          ...prev,
-          mode: material.data?.mode || prev.mode,
-          selectedFilename: material.sourceBook && material.sourceBook !== 'General Tutor'
-            ? material.sourceBook
-            : prev.selectedFilename,
-          messages: msgs,
-          draft: '',
-        };
-        syncKeyToBackend('tutor', next, updatedAt);
-        return next;
-      });
+      const next = {
+        ...tutorRef.current,
+        mode: material.data?.mode || tutorRef.current.mode,
+        selectedFilename: material.sourceBook && material.sourceBook !== 'General Tutor'
+          ? material.sourceBook
+          : tutorRef.current.selectedFilename,
+        messages: msgs,
+        draft: '',
+        updatedAt,
+      };
+      setTutor(next);
+      syncKeyToBackend('tutor', next, updatedAt);
       return '/ai-tutor';
     }
 
@@ -720,37 +834,37 @@ export function StudyProvider({ children }) {
     const toolKey = toolMap[material.kind];
     if (!toolKey) return '/dashboard';
 
-    setTools((prev) => {
-      const updatedTool = {
-        ...prev[toolKey],
-        selectedFilename: material.sourceBook || prev[toolKey].selectedFilename,
-        topic: material.topic || '',
-        viewMode: 'result',
-        result: material.data,
-        sourceNote: `Opened from Saved Materials (${new Date(material.createdAt).toLocaleDateString()}).`,
-        generatedFrom: material.sourceBook || prev[toolKey].generatedFrom,
+    const currentTool = toolsRef.current[toolKey];
+    const updatedTool = {
+      ...currentTool,
+      selectedFilename: material.sourceBook || currentTool.selectedFilename,
+      topic: material.topic || '',
+      viewMode: 'result',
+      result: material.data,
+      sourceNote: `Opened from Saved Materials (${new Date(material.createdAt).toLocaleDateString()}).`,
+      generatedFrom: material.sourceBook || currentTool.generatedFrom,
+      error: '',
+      updatedAt,
+    };
+    setTools((prev) => ({ ...prev, [toolKey]: updatedTool }));
+
+    if (toolKey === 'quiz') {
+      const freshQuizUi = {
+        quizId: makeQuizId(),
+        answers: {},
+        submitted: false,
+        score: null,
         error: '',
-        updatedAt,
       };
-      if (toolKey === 'quiz') {
-        const freshQuizUi = {
-          quizId: makeQuizId(),
-          answers: {},
-          submitted: false,
-          score: null,
-          error: '',
-        };
-        setQuizUi(freshQuizUi);
-        syncKeyToBackend('quiz', { tool: updatedTool, quizUi: freshQuizUi }, updatedAt);
-      } else if (toolKey === 'flashcards') {
-        const freshFlashUi = { index: 0, showAnswer: false };
-        setFlashcardUi(freshFlashUi);
-        syncKeyToBackend('flashcards', { tool: updatedTool, flashcardUi: freshFlashUi }, updatedAt);
-      } else {
-        syncKeyToBackend(toolKey, { tool: updatedTool }, updatedAt);
-      }
-      return { ...prev, [toolKey]: updatedTool };
-    });
+      setQuizUi(freshQuizUi);
+      syncKeyToBackend('quiz', { tool: updatedTool, quizUi: freshQuizUi }, updatedAt);
+    } else if (toolKey === 'flashcards') {
+      const freshFlashUi = { index: 0, showAnswer: false };
+      setFlashcardUi(freshFlashUi);
+      syncKeyToBackend('flashcards', { tool: updatedTool, flashcardUi: freshFlashUi }, updatedAt);
+    } else {
+      syncKeyToBackend(toolKey, { tool: updatedTool }, updatedAt);
+    }
 
     if (toolKey === 'summarizer') return '/summarizer';
     if (toolKey === 'quiz') return '/quiz-generator';
@@ -758,6 +872,7 @@ export function StudyProvider({ children }) {
   }, [syncKeyToBackend]);
 
   const clearAllStudyState = useCallback(async () => {
+    skipNextLocalWriteRef.current = true;
     clearLocalStudyState();
     try {
       await clearPersistedState();
@@ -775,13 +890,14 @@ export function StudyProvider({ children }) {
     setQuizUi({ quizId: '', answers: {}, submitted: false, score: null, error: '' });
     setQuizAttempts([]);
     setFlashcardUi({ index: 0, showAnswer: false });
-    setTutor({ mode: 'general', selectedFilename: firstFilename, messages: [], draft: '' });
+    setTutor({ mode: 'general', selectedFilename: firstFilename, messages: [], draft: '', updatedAt: null });
     setTutorError('');
     setProfile({
       grade: 5,
       language: 'English',
       learningStyle: 'balanced',
       customPreferences: '',
+      model: '',
       updatedAt: null,
     });
   }, [documents]);
@@ -811,6 +927,7 @@ export function StudyProvider({ children }) {
     tutorError,
     setTutorField,
     sendTutorMessage,
+    stopTutorStream,
     clearTutorChat,
     savedMaterials,
     isLoadingMaterials,
@@ -844,6 +961,7 @@ export function StudyProvider({ children }) {
     tutorError,
     setTutorField,
     sendTutorMessage,
+    stopTutorStream,
     clearTutorChat,
     savedMaterials,
     isLoadingMaterials,

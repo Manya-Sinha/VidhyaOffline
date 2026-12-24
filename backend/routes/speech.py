@@ -22,6 +22,7 @@ TARGET_SAMPLE_RATE = 16000
 EDGE_PAD_SAMPLES = int(0.25 * TARGET_SAMPLE_RATE)
 STT_MODEL_DIR = PROJECT_ROOT / "backend" / "models" / "faster-whisper-base"
 INDICCONFORMER_DIR = PROJECT_ROOT / "backend" / "models" / "indicconformer"
+PIPER_MODEL_DIR = PROJECT_ROOT / "backend" / "models" / "piper"
 
 LANGUAGE_SUPPORT: dict[str, dict[str, Any]] = {
     "English": {"code": "en", "indic": None, "stt": "supported", "tts": True, "note": ""},
@@ -30,7 +31,7 @@ LANGUAGE_SUPPORT: dict[str, dict[str, Any]] = {
         "code": "hi",
         "indic": "hi",
         "stt": "supported",
-        "tts": False,
+        "tts": True,
         "note": "Mixed Hindi + English speech transcribes into Devanagari/Hindi script; review or tweak English terms before sending.",
     },
     "Kannada": {
@@ -72,6 +73,37 @@ _stt_lock = threading.Lock()
 _whisper_model = None
 _indic_recognizers: dict[str, Any] = {}
 _tts_lock = threading.Lock()
+_piper_voices: dict[str, Any] = {}
+
+
+def _resolve_piper_voice_path(lang_code: str) -> Path | None:
+    if not PIPER_MODEL_DIR.is_dir():
+        return None
+    prefixes = ("hi_IN", "hi-") if lang_code == "hi" else (f"{lang_code}_", f"{lang_code}-")
+    for onnx_path in sorted(PIPER_MODEL_DIR.glob("*.onnx")):
+        if any(onnx_path.name.startswith(pref) for pref in prefixes):
+            return onnx_path
+    return None
+
+
+def _synthesize_with_piper(text: str, lang_code: str) -> bytes | None:
+    model_path = _resolve_piper_voice_path(lang_code)
+    if model_path is None:
+        return None
+    try:
+        from piper_tts import PiperVoice
+    except ImportError:
+        from piper import PiperVoice  # type: ignore
+
+    with _tts_lock:
+        voice = _piper_voices.get(lang_code)
+        if voice is None:
+            voice = PiperVoice.load(str(model_path))
+            _piper_voices[lang_code] = voice
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            voice.synthesize_wav(text[:2500], wf)
+        return buf.getvalue()
 
 
 class TtsRequest(BaseModel):
@@ -337,9 +369,18 @@ async def speech_capabilities():
     voices = _list_local_tts_voices()
     tts_languages = [
         lang
-        for lang in LANGUAGE_SUPPORT
-        if _find_tts_voice_for_language(voices, lang) is not None
+        for lang, info in LANGUAGE_SUPPORT.items()
+        if info.get("tts")
+        and (
+            _resolve_piper_voice_path(info["code"]) is not None
+            or _find_tts_voice_for_language(voices, lang) is not None
+        )
     ]
+    tts_engines = []
+    if _resolve_piper_voice_path("hi") is not None:
+        tts_engines.append("Piper neural Hindi TTS (hi_IN-rohan-medium)")
+    if voices:
+        tts_engines.append("Windows SAPI5 (pyttsx3)")
     primary_engine = (
         "AI4Bharat IndicConformer (sherpa-onnx int8) + faster-whisper-base (int8)"
         if indic_codes and whisper_ready
@@ -353,6 +394,7 @@ async def speech_capabilities():
         "languages": languages_payload,
         "ttsAvailable": len(tts_languages) > 0,
         "ttsLanguages": tts_languages,
+        "ttsEngine": " + ".join(tts_engines) if tts_engines else None,
     }
 
 
@@ -460,6 +502,19 @@ async def synthesize_speech(req: TtsRequest):
     if not text:
         raise HTTPException(status_code=400, detail="No text provided for speech synthesis.")
 
+    lang_info = LANGUAGE_SUPPORT.get(req.language, {})
+    lang_code = str(lang_info.get("code") or ("hi" if any("\u0900" <= c <= "\u097f" for c in text) else "en"))
+
+    # Prefer local neural Piper TTS when installed for the target language (e.g. Hindi).
+    if _resolve_piper_voice_path(lang_code) is not None:
+        try:
+            audio_bytes = _synthesize_with_piper(text, lang_code)
+            if audio_bytes:
+                return Response(content=audio_bytes, media_type="audio/wav")
+        except Exception:
+            # Fall through cleanly to OS SAPI5 fallback if Piper fails.
+            pass
+
     voices = _list_local_tts_voices()
     voice_id = _find_tts_voice_for_language(voices, req.language)
     if not voice_id:
@@ -467,7 +522,7 @@ async def synthesize_speech(req: TtsRequest):
             status_code=422,
             detail=(
                 f"No local offline text-to-speech voice is installed on this computer for {req.language}. "
-                "Local English speech output is supported."
+                "Local English (SAPI5) and Hindi (Piper) speech output are supported when installed."
             ),
         )
 

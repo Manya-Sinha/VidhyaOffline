@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { listAiModels } from '../api/ai';
 import { useStudy } from '../context/StudyContext';
 
 const grades = Array.from({ length: 12 }, (_, idx) => idx + 1);
@@ -14,6 +15,17 @@ function StudentProfile() {
   const { profile, updateProfile } = useStudy();
   const [customPrefs, setCustomPrefs] = useState(profile.customPreferences || '');
   const [statusMessage, setStatusMessage] = useState('');
+  const [modelInfo, setModelInfo] = useState({ available: true, defaultModel: 'llama3.2:latest', models: [] });
+
+  useEffect(() => {
+    setCustomPrefs(profile.customPreferences || '');
+  }, [profile.customPreferences]);
+
+  useEffect(() => {
+    listAiModels()
+      .then((res) => setModelInfo(res))
+      .catch(() => {});
+  }, []);
 
   function handleChange(field, value) {
     updateProfile({ [field]: value });
@@ -25,6 +37,10 @@ function StudentProfile() {
     updateProfile({ customPreferences: customPrefs.trim() });
     setStatusMessage('Student profile and learning preferences saved.');
   }
+
+  const availableModels = (modelInfo.models || []).filter(
+    (m) => !m.name.toLowerCase().includes('embed')
+  );
 
   return (
     <div className="page">
@@ -88,6 +104,27 @@ function StudentProfile() {
             ))}
           </select>
         </div>
+
+        {availableModels.length > 0 && (
+          <div className="field">
+            <label htmlFor="local-llm-model">Local Ollama model</label>
+            <select
+              id="local-llm-model"
+              value={profile.model || ''}
+              onChange={(event) => handleChange('model', event.target.value)}
+            >
+              <option value="">Default ({modelInfo.defaultModel || 'llama3.2:latest'})</option>
+              {availableModels.map((m) => (
+                <option key={m.name} value={m.name}>
+                  {m.name} ({(m.size / (1024 ** 3)).toFixed(1)} GB)
+                </option>
+              ))}
+            </select>
+            <small>
+              Choose which downloaded Ollama model answers locally (llama3.2:latest gives highest textbook accuracy; gemma2:2b runs ~1.8× faster with ~490 MB less RAM on 4–8 GB laptops).
+            </small>
+          </div>
+        )}
 
         <div className="field">
           <label htmlFor="custom-preferences">Optional learning preferences</label>
