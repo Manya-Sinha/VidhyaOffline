@@ -9,7 +9,7 @@ from ..db import PersistedState, QuizAttempt, RecentQuizQuestion, get_session, u
 
 router = APIRouter()
 
-ALLOWED_STATE_KEYS = {"summarizer", "quiz", "flashcards", "tutor", "profile"}
+ALLOWED_STATE_KEYS = {"summarizer", "quiz", "flashcards", "mindmap", "tutor", "profile"}
 
 
 class StatePayload(BaseModel):

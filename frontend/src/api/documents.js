@@ -10,6 +10,12 @@ export async function getDocumentText(filename) {
   return requestJson(`/api/documents/text?${query.toString()}`);
 }
 
+export async function getBookSections(filename) {
+  const query = new URLSearchParams({ filename });
+  const data = await requestJson(`/api/study/sections?${query.toString()}`);
+  return Array.isArray(data.sections) ? data.sections : [];
+}
+
 export async function uploadDocument(file) {
   const form = new FormData();
   form.append('file', file);

@@ -1633,3 +1633,201 @@ textarea:focus-visible {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+/* Interactive Mind Maps */
+.mindmap-view {
+  display: grid;
+  gap: 14px;
+}
+
+.mindmap-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.mindmap-toolbar-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.mindmap-zoom-label {
+  min-width: 44px;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.mindmap-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1.65fr) minmax(270px, 0.9fr);
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 980px) {
+  .mindmap-workspace {
+    grid-template-columns: 1fr;
+  }
+}
+
+.mindmap-canvas-wrap {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-soft);
+  overflow: auto;
+  max-height: 620px;
+  min-height: 320px;
+  padding: 6px;
+}
+
+.mindmap-svg {
+  display: block;
+}
+
+.mindmap-node {
+  cursor: pointer;
+}
+
+.mindmap-node:focus-visible .mindmap-node-rect,
+.mindmap-toggle-btn:focus-visible circle {
+  outline: none;
+  stroke: var(--ink);
+  stroke-width: 3px;
+}
+
+.mindmap-node-rect {
+  fill: var(--surface);
+  stroke: var(--node-accent, var(--brand));
+  stroke-width: 1.8px;
+  transition: stroke-width 120ms ease;
+}
+
+.mindmap-node.is-root .mindmap-node-rect {
+  fill: var(--brand);
+  stroke: var(--brand-dark);
+  stroke-width: 2.4px;
+}
+
+.mindmap-node.is-selected .mindmap-node-rect {
+  stroke-width: 3.2px;
+}
+
+.mindmap-node-text {
+  fill: var(--ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  font-family: "Segoe UI", "Nirmala UI", system-ui, sans-serif;
+}
+
+.mindmap-node-text.is-root-text {
+  fill: #ffffff;
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.mindmap-node-page {
+  fill: var(--muted);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.mindmap-node-page.is-root-subtext {
+  fill: #dff5ea;
+}
+
+:root[data-theme="dark"] .mindmap-node-text.is-root-text {
+  fill: #0d2017;
+}
+
+:root[data-theme="dark"] .mindmap-node-page.is-root-subtext {
+  fill: #1b3b2c;
+}
+
+.mindmap-toggle-btn {
+  cursor: pointer;
+}
+
+.mindmap-toggle-text {
+  fill: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  pointer-events: none;
+}
+
+.mindmap-inspector {
+  position: sticky;
+  top: 12px;
+  display: grid;
+  gap: 10px;
+  padding: 16px;
+}
+
+.mindmap-inspector-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mindmap-breadcrumb {
+  margin: 0;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.mindmap-inspector-title {
+  margin: 0;
+  font-size: 17px;
+  color: var(--brand-dark);
+}
+
+.mindmap-inspector-summary {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.6;
+}
+
+.mindmap-detail-box {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-soft);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.mindmap-detail-box p {
+  margin: 0 0 6px;
+}
+
+.mindmap-detail-box p:last-child {
+  margin-bottom: 0;
+}
+
+.mindmap-detail-label {
+  margin: 0 0 6px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--brand-dark);
+}
+
+.mindmap-sub-list {
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.mindmap-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}

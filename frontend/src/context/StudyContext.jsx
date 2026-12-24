@@ -79,6 +79,13 @@ function createInitialPersistedData() {
           ? (saved.tools?.flashcards?.viewMode || 'result')
           : 'form',
       },
+      mindmap: {
+        ...createDefaultToolState(5),
+        ...(saved.tools?.mindmap || {}),
+        viewMode: saved.tools?.mindmap?.result
+          ? (saved.tools?.mindmap?.viewMode || 'result')
+          : 'form',
+      },
     },
     quizUi: {
       quizId: saved.quizUi?.quizId || '',
@@ -138,6 +145,7 @@ export function StudyProvider({ children }) {
     summarizer: false,
     quiz: false,
     flashcards: false,
+    mindmap: false,
   });
 
   const [quizUi, setQuizUi] = useState(initialRef.current.quizUi);
@@ -195,8 +203,9 @@ export function StudyProvider({ children }) {
     setTools((prev) => {
       let changed = false;
       const next = { ...prev };
-      for (const key of ['summarizer', 'quiz', 'flashcards']) {
-        const current = prev[key].selectedFilename;
+      for (const key of ['summarizer', 'quiz', 'flashcards', 'mindmap']) {
+        const current = prev[key]?.selectedFilename || '';
+        if (key === 'mindmap' && current === '__none__') continue;
         const valid = current && books.some((book) => book.filename === current);
         if (!valid && firstFilename !== current) {
           next[key] = { ...prev[key], selectedFilename: firstFilename };
@@ -257,7 +266,7 @@ export function StudyProvider({ children }) {
         setTools((prev) => {
           const next = { ...prev };
           let changed = false;
-          for (const key of ['summarizer', 'quiz', 'flashcards']) {
+          for (const key of ['summarizer', 'quiz', 'flashcards', 'mindmap']) {
             const remoteEntry = remoteStates[key];
             const remoteData = remoteEntry?.data;
             const remoteTs = remoteEntry?.updatedAt || '';
@@ -381,20 +390,23 @@ export function StudyProvider({ children }) {
 
   const generateStudyTool = useCallback(async (
     toolKey,
-    { endpoint, promptBuilder, activity, activityKind, aiMode = 'general', parseResult }
+    { endpoint, promptBuilder, activity, activityKind, aiMode = 'general', parseResult, allowEmptyFilename = false }
   ) => {
     const currentTool = toolsRef.current[toolKey];
-    const filename = currentTool?.selectedFilename;
+    const rawFilename = currentTool?.selectedFilename || '';
+    const filename = rawFilename === '__none__' ? '' : rawFilename;
     const count = currentTool?.count || 5;
     const topic = currentTool?.topic || '';
     const summaryType = currentTool?.summaryType || 'chapter';
 
-    if (!filename) {
+    if (!filename && !(allowEmptyFilename && topic.trim())) {
       setTools((prev) => ({
         ...prev,
         [toolKey]: {
           ...prev[toolKey],
-          error: 'Upload a PDF in My Books before using this tool.',
+          error: allowEmptyFilename
+            ? 'Select a textbook PDF or enter a topic to continue.'
+            : 'Upload a PDF in My Books before using this tool.',
         },
       }));
       return;
@@ -830,6 +842,7 @@ export function StudyProvider({ children }) {
       summary: 'summarizer',
       quiz: 'quiz',
       flashcards: 'flashcards',
+      mindmap: 'mindmap',
     };
     const toolKey = toolMap[material.kind];
     if (!toolKey) return '/dashboard';
@@ -837,12 +850,12 @@ export function StudyProvider({ children }) {
     const currentTool = toolsRef.current[toolKey];
     const updatedTool = {
       ...currentTool,
-      selectedFilename: material.sourceBook || currentTool.selectedFilename,
+      selectedFilename: material.sourceBook || (toolKey === 'mindmap' ? '__none__' : currentTool.selectedFilename),
       topic: material.topic || '',
       viewMode: 'result',
       result: material.data,
       sourceNote: `Opened from Saved Materials (${new Date(material.createdAt).toLocaleDateString()}).`,
-      generatedFrom: material.sourceBook || currentTool.generatedFrom,
+      generatedFrom: material.sourceBook || (toolKey === 'mindmap' ? '' : currentTool.generatedFrom),
       error: '',
       updatedAt,
     };
@@ -868,7 +881,32 @@ export function StudyProvider({ children }) {
 
     if (toolKey === 'summarizer') return '/summarizer';
     if (toolKey === 'quiz') return '/quiz-generator';
+    if (toolKey === 'mindmap') return '/mind-maps';
     return '/flashcards';
+  }, [syncKeyToBackend]);
+
+  const updateMindMapNodeDetail = useCallback((nodeId, detail) => {
+    const patchTree = (node) => {
+      if (!node || typeof node !== 'object') return node;
+      if (node.id === nodeId) {
+        return { ...node, ...detail };
+      }
+      if (!Array.isArray(node.children) || !node.children.length) return node;
+      return { ...node, children: node.children.map(patchTree) };
+    };
+    const updatedAt = new Date().toISOString();
+    const currentMapTool = toolsRef.current.mindmap;
+    if (!currentMapTool?.result?.root) return;
+    const nextTool = {
+      ...currentMapTool,
+      result: {
+        ...currentMapTool.result,
+        root: patchTree(currentMapTool.result.root),
+      },
+      updatedAt,
+    };
+    setTools((prev) => ({ ...prev, mindmap: nextTool }));
+    syncKeyToBackend('mindmap', { tool: nextTool }, updatedAt);
   }, [syncKeyToBackend]);
 
   const clearAllStudyState = useCallback(async () => {
@@ -886,6 +924,7 @@ export function StudyProvider({ children }) {
       summarizer: { ...createDefaultToolState(5), selectedFilename: firstFilename },
       quiz: { ...createDefaultToolState(5), selectedFilename: firstFilename },
       flashcards: { ...createDefaultToolState(5), selectedFilename: firstFilename },
+      mindmap: { ...createDefaultToolState(5), selectedFilename: firstFilename },
     });
     setQuizUi({ quizId: '', answers: {}, submitted: false, score: null, error: '' });
     setQuizAttempts([]);
@@ -935,6 +974,7 @@ export function StudyProvider({ children }) {
     saveCurrentMaterial,
     deleteSavedMaterial,
     openSavedMaterial,
+    updateMindMapNodeDetail,
     clearAllStudyState,
   }), [
     documents,
@@ -969,6 +1009,7 @@ export function StudyProvider({ children }) {
     saveCurrentMaterial,
     deleteSavedMaterial,
     openSavedMaterial,
+    updateMindMapNodeDetail,
     clearAllStudyState,
   ]);
 

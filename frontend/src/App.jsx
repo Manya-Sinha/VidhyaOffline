@@ -8,6 +8,7 @@ import MyBooks from './pages/MyBooks';
 import Summarizer from './pages/Summarizer';
 import QuizGenerator from './pages/QuizGenerator';
 import Flashcards from './pages/Flashcards';
+import MindMaps from './pages/MindMaps';
 import SavedMaterials from './pages/SavedMaterials';
 import StudentProfile from './pages/StudentProfile';
 import LanguageSettings from './pages/LanguageSettings';
@@ -21,6 +22,7 @@ const pageTitles = {
   '/summarizer': 'Summarizer',
   '/quiz-generator': 'Quiz Generator',
   '/flashcards': 'Flashcards',
+  '/mind-maps': 'Mind Maps',
   '/saved-materials': 'Saved Materials',
   '/profile': 'Student Profile',
   '/language-settings': 'Language Settings',
@@ -84,6 +86,7 @@ function AppShell() {
             <Route path="/summarizer" element={<Summarizer />} />
             <Route path="/quiz-generator" element={<QuizGenerator />} />
             <Route path="/flashcards" element={<Flashcards />} />
+            <Route path="/mind-maps" element={<MindMaps />} />
             <Route path="/saved-materials" element={<SavedMaterials />} />
             <Route path="/profile" element={<StudentProfile />} />
             <Route path="/language-settings" element={<LanguageSettings />} />

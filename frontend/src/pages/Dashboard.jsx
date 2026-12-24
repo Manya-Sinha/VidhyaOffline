@@ -8,6 +8,7 @@ const studyTools = [
   { title: 'Summarizer', description: 'Turn a textbook into clear key points.', path: '/summarizer', icon: '≡' },
   { title: 'Quiz Generator', description: 'Practice with questions from your books.', path: '/quiz-generator', icon: '?' },
   { title: 'Flashcards', description: 'Review important ideas with quick cards.', path: '/flashcards', icon: '▣' },
+  { title: 'Mind Maps', description: 'Explore interactive concept maps with explanations.', path: '/mind-maps', icon: '◈' },
   { title: 'Preferences', description: 'Choose your AI response language and theme.', path: '/settings', icon: '⚙' },
 ];
 

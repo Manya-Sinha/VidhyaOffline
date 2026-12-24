@@ -176,3 +176,28 @@ export async function generateStudyEndpoint(
   recordActivity(activity, kind);
   return data;
 }
+
+export async function explainMindMapNode({
+  filename = '',
+  topic = '',
+  nodeLabel,
+  parentPath = [],
+  nodeSummary = '',
+  page = null,
+  profile = null,
+}) {
+  const effectiveProfile = buildEffectiveProfile(profile);
+  return requestJson('/api/study/mindmap/explain', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      filename,
+      topic,
+      nodeLabel,
+      parentPath,
+      nodeSummary,
+      page,
+      profile: effectiveProfile,
+    }),
+  });
+}

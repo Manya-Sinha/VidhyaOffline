@@ -37,11 +37,21 @@ _FRONT_MATTER_MARKERS = (
 
 
 class StudyGenerateRequest(BaseModel):
-    filename: str
+    filename: str = ""
     count: int = Field(default=5, ge=1, le=15)
     topic: str = ""
     summaryType: str = "chapter"  # "chapter" or "key_points"
     excludeQuestions: list[str] = Field(default_factory=list)
+    profile: StudentProfile | None = None
+
+
+class MindMapNodeExplainRequest(BaseModel):
+    filename: str = ""
+    topic: str = ""
+    nodeLabel: str
+    parentPath: list[str] = Field(default_factory=list)
+    nodeSummary: str = ""
+    page: int | None = None
     profile: StudentProfile | None = None
 
 
@@ -58,11 +68,14 @@ def _select_study_chunks(
     max_chars: int = 6800,
     randomize_sampling: bool = False,
 ) -> list[dict[str, Any]]:
+    filename_clean = (filename or "").strip()
+    if not filename_clean:
+        raise ValueError("Please select an uploaded textbook PDF.")
     topic_clean = (topic or "").strip()
     if topic_clean:
-        chunks = retrieve_relevant_chunks(topic_clean, filename=filename, top_k=max_chunks)
+        chunks = retrieve_relevant_chunks(topic_clean, filename=filename_clean, top_k=max_chunks)
     else:
-        all_chunks = get_book_chunks(filename)
+        all_chunks = get_book_chunks(filename_clean)
         content_chunks = [c for c in all_chunks if not _is_front_matter(c["text"])]
         pool = content_chunks if len(content_chunks) >= 2 else all_chunks
         if len(pool) <= max_chunks:
@@ -185,6 +198,47 @@ def _is_bad_flashcard_text(front: str, back: str) -> bool:
     return False
 
 
+_SECTION_HEADING_RE = re.compile(
+    r"^(?:chapter|unit|lesson|topic|section|अध्याय|पाठ|इकाई)\b[\s:.-]*\S+",
+    re.IGNORECASE,
+)
+
+
+def _extract_book_sections(chunks: list[dict[str, Any]], limit: int = 8) -> list[dict[str, Any]]:
+    sections: list[dict[str, Any]] = []
+    seen_titles: set[str] = set()
+    seen_pages: set[int] = set()
+
+    for chunk in chunks:
+        text = chunk.get("text") or ""
+        if _is_front_matter(text):
+            continue
+        page_num = int(chunk.get("page_number") or 1)
+        lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines() if ln.strip()]
+        candidate = ""
+        for ln in lines[:4]:
+            if _SECTION_HEADING_RE.match(ln):
+                candidate = ln
+                break
+        if not candidate and lines and page_num not in seen_pages:
+            first = lines[0]
+            if 6 <= len(first) <= 68 and not first.endswith("."):
+                candidate = first
+        if not candidate:
+            continue
+        if len(candidate) > 64:
+            candidate = candidate[:61].rstrip(" ,;:-") + "…"
+        key = candidate.lower()
+        if key in seen_titles:
+            continue
+        seen_titles.add(key)
+        seen_pages.add(page_num)
+        sections.append({"title": candidate, "page": page_num})
+        if len(sections) >= limit:
+            break
+    return sections
+
+
 @router.get("/api/study/sections")
 async def get_book_sections(filename: str = Query(...)):
     try:
@@ -195,10 +249,12 @@ async def get_book_sections(filename: str = Query(...)):
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     pages = sorted({int(c["page_number"]) for c in chunks})
+    sections = _extract_book_sections(chunks)
     return {
         "filename": filename,
         "totalPages": len(pages),
         "chunkCount": len(chunks),
+        "sections": sections,
     }
 
 
@@ -831,4 +887,346 @@ async def generate_summary(req: StudyGenerateRequest):
         "source_reference": f"{req.filename} (Pages {', '.join(map(str, pages_used))})",
         "notice": f"Generated {summary_type.replace('_', ' ')} grounded in pages {', '.join(map(str, pages_used))}.",
         "sources": [{"filename": req.filename, "pages": pages_used}],
+    }
+
+
+def _normalize_mindmap_node(
+    raw_node: Any,
+    *,
+    node_id: str,
+    depth: int,
+    filename: str,
+    chunks: list[dict[str, Any]],
+    fallback_page: int | None = None,
+) -> dict[str, Any] | None:
+    if not isinstance(raw_node, dict):
+        return None
+    label = re.sub(r"\s+", " ", str(raw_node.get("label") or raw_node.get("title") or "")).strip()
+    if not label:
+        return None
+    if len(label) > 72:
+        label = label[:69].rstrip(" ,;:-") + "…"
+
+    summary = re.sub(r"\s+", " ", str(raw_node.get("summary") or raw_node.get("description") or "")).strip()
+    raw_children = raw_node.get("children") or raw_node.get("subtopics") or raw_node.get("branches") or []
+
+    page_num: int | None = None
+    if chunks:
+        hint = raw_node.get("page_number") or raw_node.get("page") or fallback_page
+        page_num = _match_best_page(f"{label} {summary}", chunks, hint)
+
+    children: list[dict[str, Any]] = []
+    seen_labels: set[str] = set()
+    if depth < 3 and isinstance(raw_children, list):
+        for child in raw_children:
+            if not isinstance(child, dict):
+                continue
+            raw_child_label = re.sub(
+                r"\s+", " ", str(child.get("label") or child.get("title") or "")
+            ).strip()
+            if not raw_child_label or raw_child_label.lower() in seen_labels:
+                continue
+            seen_labels.add(raw_child_label.lower())
+            normalized_child = _normalize_mindmap_node(
+                child,
+                node_id=f"{node_id}-{len(children)}",
+                depth=depth + 1,
+                filename=filename,
+                chunks=chunks,
+                fallback_page=page_num,
+            )
+            if normalized_child is not None:
+                children.append(normalized_child)
+            if len(children) >= (6 if depth == 0 else 4):
+                break
+
+    node: dict[str, Any] = {
+        "id": node_id,
+        "label": label,
+        "summary": summary or f"Key concept connected to {label}.",
+        "children": children,
+    }
+    if page_num is not None:
+        node["page"] = page_num
+        if filename:
+            node["source_reference"] = f"{filename}, Page {page_num}"
+    return node
+
+
+def _collect_mindmap_pages(node: dict[str, Any] | None, out: set[int]) -> None:
+    if not isinstance(node, dict):
+        return
+    if isinstance(node.get("page"), int) and node["page"] > 0:
+        out.add(node["page"])
+    for child in node.get("children") or []:
+        _collect_mindmap_pages(child, out)
+
+
+@router.post("/api/study/mindmap")
+async def generate_mindmap(req: StudyGenerateRequest):
+    prof = req.profile or StudentProfile()
+    language = (prof.language or "English").strip() or "English"
+    filename_clean = (req.filename or "").strip()
+    topic_clean = (req.topic or "").strip()
+
+    if not filename_clean and not topic_clean:
+        raise HTTPException(
+            status_code=422,
+            detail="Select an uploaded book or enter a topic to generate a mind map.",
+        )
+
+    chunks: list[dict[str, Any]] = []
+    if filename_clean:
+        try:
+            chunks = _select_study_chunks(
+                filename_clean,
+                topic=topic_clean,
+                max_chunks=9,
+                max_chars=7000,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if not chunks:
+            raise HTTPException(status_code=422, detail="No readable textbook content found for a mind map.")
+
+    map_subject = topic_clean or (filename_clean.rsplit(".", 1)[0] if filename_clean else "Study Topic")
+    context_text = _format_context(chunks) if chunks else ""
+
+    source_rule = (
+        "- Use ONLY concepts, facts, and terms grounded in the TEXTBOOK EXCERPTS. Set integer page_number from [Page N].\n"
+        if chunks
+        else "- Cover the essential concepts accurately for this student's class level. Set page_number to 0.\n"
+    )
+    system_prompt = "\n".join(
+        [
+            "You are an expert school teacher creating a structured, student-friendly concept mind map.",
+            _grade_guidance(prof.grade),
+            f"CRITICAL LANGUAGE RULE: Write ALL titles, node labels, and summaries strictly in clear, natural {language}.",
+            "MIND MAP STRUCTURE RULES:",
+            "- Create 1 central root node, 4 concise main branches covering distinct big ideas, and 2 to 3 sub-nodes under each branch.",
+            "- Keep each label short and scannable (2 to 5 words) so nodes fit neatly on an interactive diagram.",
+            "- Give every node a concise 1-sentence summary adapted to the student's Class.",
+            source_rule.rstrip(),
+            "- Return ONLY valid JSON matching the schema.",
+        ]
+    )
+
+    leaf_schema = {
+        "type": "object",
+        "properties": {
+            "label": {"type": "string"},
+            "summary": {"type": "string"},
+            "page_number": {"type": "integer"},
+        },
+        "required": ["label", "summary", "page_number"],
+        "additionalProperties": False,
+    }
+    branch_schema = {
+        "type": "object",
+        "properties": {
+            "label": {"type": "string"},
+            "summary": {"type": "string"},
+            "page_number": {"type": "integer"},
+            "children": {"type": "array", "items": leaf_schema},
+        },
+        "required": ["label", "summary", "page_number", "children"],
+        "additionalProperties": False,
+    }
+    schema = {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string"},
+            "root": {
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string"},
+                    "summary": {"type": "string"},
+                    "page_number": {"type": "integer"},
+                    "children": {"type": "array", "items": branch_schema},
+                },
+                "required": ["label", "summary", "page_number", "children"],
+                "additionalProperties": False,
+            },
+        },
+        "required": ["title", "root"],
+        "additionalProperties": False,
+    }
+
+    normalized_root: dict[str, Any] | None = None
+    map_title = map_subject
+
+    for attempt in range(2):
+        retry_hint = " CRITICAL: Return strict valid JSON matching the exact schema with non-empty branches." if attempt > 0 else ""
+        if chunks:
+            user_prompt = (
+                f"Create an interactive study mind map from '{filename_clean}'"
+                + (f" on chapter/topic '{topic_clean}'" if topic_clean else "")
+                + f". {_grade_short_reminder(prof.grade)}{retry_hint}\n"
+                + 'Schema: {"title":"...","root":{"label":"...","summary":"...","page_number":1,"children":[{"label":"...","summary":"...","page_number":1,"children":[{"label":"...","summary":"...","page_number":1}]}]}}.\n\n'
+                + context_text
+            )
+        else:
+            user_prompt = (
+                f"Create a clear interactive study mind map for school students on the topic: '{topic_clean}'. "
+                f"{_grade_short_reminder(prof.grade)}{retry_hint}\n"
+                + 'Schema: {"title":"...","root":{"label":"...","summary":"...","page_number":0,"children":[{"label":"...","summary":"...","page_number":0,"children":[{"label":"...","summary":"...","page_number":0}]}]}}.'
+            )
+
+        try:
+            raw = await call_ollama_chat(
+                [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+                model=prof.model,
+                response_format=schema,
+                num_predict=1400,
+                temperature=0.3 if attempt == 0 else 0.45,
+                repeat_penalty=1.12,
+                num_ctx=4096,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Local AI service error: {exc}") from exc
+
+        parsed = _parse_json_dict(raw)
+        if not parsed:
+            continue
+
+        raw_root = parsed.get("root")
+        candidate_root = _normalize_mindmap_node(
+            raw_root,
+            node_id="root",
+            depth=0,
+            filename=filename_clean,
+            chunks=chunks,
+        )
+        if candidate_root and len(candidate_root.get("children") or []) >= 2:
+            normalized_root = candidate_root
+            map_title = re.sub(r"\s+", " ", str(parsed.get("title", ""))).strip() or candidate_root["label"]
+            break
+
+    if not normalized_root:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not generate a structured mind map from this input. Try specifying a clear topic or chapter.",
+        )
+
+    pages_set: set[int] = set()
+    _collect_mindmap_pages(normalized_root, pages_set)
+    pages_used = sorted(pages_set)
+    source_ref = (
+        f"{filename_clean} (Pages {', '.join(map(str, pages_used))})"
+        if filename_clean and pages_used
+        else (filename_clean or f"Topic: {topic_clean}")
+    )
+    notice = (
+        f"Generated interactive mind map grounded in pages {', '.join(map(str, pages_used))}."
+        if filename_clean and pages_used
+        else f"Generated interactive mind map for '{topic_clean or map_title}'."
+    )
+
+    return {
+        "title": map_title,
+        "topic": topic_clean,
+        "root": normalized_root,
+        "pages": pages_used,
+        "source_reference": source_ref,
+        "notice": notice,
+        "sources": [{"filename": filename_clean, "pages": pages_used}] if filename_clean else [],
+    }
+
+
+@router.post("/api/study/mindmap/explain")
+async def explain_mindmap_node(req: MindMapNodeExplainRequest):
+    prof = req.profile or StudentProfile()
+    language = (prof.language or "English").strip() or "English"
+    node_label = re.sub(r"\s+", " ", (req.nodeLabel or "")).strip()
+    if not node_label:
+        raise HTTPException(status_code=422, detail="A concept label is required.")
+
+    filename_clean = (req.filename or "").strip()
+    topic_clean = (req.topic or "").strip()
+    path_str = " -> ".join(p.strip() for p in (req.parentPath or []) if p and p.strip())
+    query_text = " ".join(part for part in (topic_clean, path_str, node_label) if part).strip()
+
+    chunks: list[dict[str, Any]] = []
+    if filename_clean:
+        try:
+            chunks = retrieve_relevant_chunks(query_text, filename=filename_clean, top_k=4)
+        except Exception:
+            chunks = []
+
+    page_num: int | None = None
+    if chunks:
+        page_num = _match_best_page(f"{node_label} {req.nodeSummary}", chunks, req.page)
+
+    system_prompt = "\n".join(
+        [
+            "You are Vidhya, a warm and clear school tutor explaining one node of a study mind map.",
+            _grade_guidance(prof.grade),
+            f"Write your entire explanation and example strictly in natural, clear {language}.",
+            (
+                "Explain strictly from the TEXTBOOK EXCERPTS without inventing outside facts."
+                if chunks
+                else "Give a clear, accurate school-level explanation adapted to the student's Class."
+            ),
+            "Return ONLY valid JSON: {\"explanation\":\"...\",\"example\":\"...\"}.",
+        ]
+    )
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "explanation": {"type": "string"},
+            "example": {"type": "string"},
+        },
+        "required": ["explanation", "example"],
+        "additionalProperties": False,
+    }
+
+    user_parts = [
+        f"Concept to explain: {node_label}",
+        f"Mind map path: {path_str or node_label}",
+    ]
+    if req.nodeSummary:
+        user_parts.append(f"Brief node note: {req.nodeSummary}")
+    user_parts.append(
+        f"Give a helpful 3-4 sentence explanation plus 1 concrete relatable example. {_grade_short_reminder(prof.grade)}"
+    )
+    if chunks:
+        user_parts.append("\nTEXTBOOK EXCERPTS:\n" + _format_context(chunks))
+
+    explanation = ""
+    example = ""
+    for attempt in range(2):
+        try:
+            raw = await call_ollama_chat(
+                [{"role": "system", "content": system_prompt}, {"role": "user", "content": "\n".join(user_parts)}],
+                model=prof.model,
+                response_format=schema if attempt == 0 else None,
+                num_predict=450,
+                temperature=0.3 if attempt == 0 else 0.4,
+                repeat_penalty=1.12,
+                num_ctx=4096,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Local AI service error: {exc}") from exc
+
+        parsed = _parse_json_dict(raw)
+        if parsed and str(parsed.get("explanation", "")).strip():
+            explanation = re.sub(r"\s+", " ", str(parsed["explanation"])).strip()
+            example = re.sub(r"\s+", " ", str(parsed.get("example", ""))).strip()
+            break
+        if attempt == 1 and raw.strip():
+            explanation = raw.strip()
+            break
+
+    if not explanation:
+        explanation = req.nodeSummary or f"{node_label} is an important part of {topic_clean or 'this topic'}."
+
+    return {
+        "nodeLabel": node_label,
+        "explanation": explanation,
+        "example": example,
+        "page": page_num,
+        "source_reference": f"{filename_clean}, Page {page_num}" if filename_clean and page_num else "",
     }

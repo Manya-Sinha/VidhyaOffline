@@ -8,6 +8,7 @@ const navItems = [
   { name: 'Summarizer', path: '/summarizer', icon: 'S' },
   { name: 'Quiz Generator', path: '/quiz-generator', icon: 'Q' },
   { name: 'Flashcards', path: '/flashcards', icon: 'F' },
+  { name: 'Mind Maps', path: '/mind-maps', icon: '◈' },
   { name: 'Saved Materials', path: '/saved-materials', icon: '★' },
   { name: 'Student Profile', path: '/profile', icon: 'P' },
   { name: 'Language Settings', path: '/language-settings', icon: 'L' },

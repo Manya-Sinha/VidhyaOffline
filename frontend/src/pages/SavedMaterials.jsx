@@ -7,6 +7,7 @@ const KIND_LABELS = {
   summary: 'Summary',
   quiz: 'Quiz',
   flashcards: 'Flashcards',
+  mindmap: 'Mind Map',
   tutor: 'AI Tutor',
 };
 
@@ -15,6 +16,7 @@ const FILTERS = [
   { key: 'summary', label: 'Summaries' },
   { key: 'quiz', label: 'Quizzes' },
   { key: 'flashcards', label: 'Flashcards' },
+  { key: 'mindmap', label: 'Mind Maps' },
   { key: 'tutor', label: 'AI Tutor' },
 ];
 
@@ -101,7 +103,7 @@ function SavedMaterials() {
       ) : visibleItems.length === 0 ? (
         <section className="panel">
           <div className="empty-prompt">
-            No saved materials yet. Use the <strong>Save</strong> button in Summarizer, Quiz Generator, Flashcards, or AI Tutor to store items here.
+            No saved materials yet. Use the <strong>Save</strong> button in Summarizer, Quiz Generator, Flashcards, Mind Maps, or AI Tutor to store items here.
           </div>
         </section>
       ) : (

@@ -14,7 +14,7 @@ from ..db import SavedMaterial, get_session, utc_now_iso
 
 router = APIRouter()
 
-ALLOWED_KINDS = {"summary", "quiz", "flashcards", "tutor"}
+ALLOWED_KINDS = {"summary", "quiz", "flashcards", "tutor", "mindmap"}
 
 
 class SaveMaterialRequest(BaseModel):
@@ -175,6 +175,77 @@ def _render_tutor_html(data: Any) -> str:
     return "".join(parts)
 
 
+def _render_mindmap_html(data: Any) -> str:
+    if not isinstance(data, dict) or not isinstance(data.get("root"), dict):
+        return "<p>No mind map content.</p>"
+
+    root = data["root"]
+    palette = ["#147253", "#0f766e", "#1d4ed8", "#b45309", "#7e22ce", "#be123c"]
+
+    def _render_subnodes(children: list[Any], depth: int = 1) -> str:
+        if not children:
+            return ""
+        items_html: list[str] = ["<ul style='margin:4px 0 6px 18px;padding:0;'>"]
+        for child in children:
+            if not isinstance(child, dict):
+                continue
+            page = f" <span class='badge'>(Page {_esc(child.get('page'))})</span>" if child.get("page") else ""
+            summary = f" — {_esc(child.get('summary'))}" if child.get("summary") else ""
+            deep = (
+                f"<div class='meta-note'><strong>Detailed explanation:</strong> {_esc(child.get('detailedExplanation'))}"
+                + (f" <em>Example: {_esc(child.get('detailedExample'))}</em>" if child.get("detailedExample") else "")
+                + "</div>"
+                if child.get("detailedExplanation")
+                else ""
+            )
+            sub_html = _render_subnodes(child.get("children") or [], depth + 1) if depth < 3 else ""
+            items_html.append(
+                f"<li><strong>{_esc(child.get('label', ''))}</strong>{page}{summary}{deep}{sub_html}</li>"
+            )
+        items_html.append("</ul>")
+        return "".join(items_html)
+
+    root_page = f" <span class='badge'>(Page {_esc(root.get('page'))})</span>" if root.get("page") else ""
+    parts: list[str] = [
+        f"<div class='card' style='border-left:4px solid #147253;'>"
+        f"<p class='q-title'>Central Topic: {_esc(root.get('label', ''))}{root_page}</p>"
+        f"<p class='body-text'>{_esc(root.get('summary', ''))}</p>"
+        + (
+            f"<p class='meta-note'><strong>Detailed explanation:</strong> {_esc(root.get('detailedExplanation'))}</p>"
+            if root.get("detailedExplanation")
+            else ""
+        )
+        + "</div>",
+        "<h2>Concept Branches</h2>",
+    ]
+
+    branches = root.get("children") or []
+    for idx, branch in enumerate(branches):
+        if not isinstance(branch, dict):
+            continue
+        color = palette[idx % len(palette)]
+        b_page = f" <span class='badge'>(Page {_esc(branch.get('page'))})</span>" if branch.get("page") else ""
+        b_deep = (
+            f"<p class='meta-note'><strong>Detailed explanation:</strong> {_esc(branch.get('detailedExplanation'))}"
+            + (f" <em>Example: {_esc(branch.get('detailedExample'))}</em>" if branch.get("detailedExample") else "")
+            + "</p>"
+            if branch.get("detailedExplanation")
+            else ""
+        )
+        parts.append(
+            f"<div class='card' style='border-left:4px solid {color};'>"
+            f"<p class='q-title' style='color:{color};'>{idx + 1}. {_esc(branch.get('label', ''))}{b_page}</p>"
+            f"<p class='body-text'>{_esc(branch.get('summary', ''))}</p>"
+            f"{b_deep}"
+            f"{_render_subnodes(branch.get('children') or [])}"
+            "</div>"
+        )
+
+    if data.get("source_reference"):
+        parts.append(f"<p class='meta-note'><strong>Source:</strong> {_esc(data['source_reference'])}</p>")
+    return "".join(parts)
+
+
 def build_material_pdf(req: ExportPdfRequest) -> bytes:
     kind = req.kind if req.kind in ALLOWED_KINDS else "summary"
     kind_labels = {
@@ -182,6 +253,7 @@ def build_material_pdf(req: ExportPdfRequest) -> bytes:
         "quiz": "Practice Quiz" + (" (With Answers)" if req.includeAnswers else " (Question Paper)"),
         "flashcards": "Flashcards",
         "tutor": "AI Tutor Conversation",
+        "mindmap": "Study Mind Map",
     }
 
     if kind == "summary":
@@ -190,6 +262,8 @@ def build_material_pdf(req: ExportPdfRequest) -> bytes:
         body_html = _render_quiz_html(req.data, req.includeAnswers)
     elif kind == "flashcards":
         body_html = _render_flashcards_html(req.data)
+    elif kind == "mindmap":
+        body_html = _render_mindmap_html(req.data)
     else:
         body_html = _render_tutor_html(req.data)
 
