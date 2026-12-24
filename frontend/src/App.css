@@ -766,12 +766,62 @@ textarea:focus-visible {
 
 .chat-form {
   display: flex;
+  align-items: flex-end;
   gap: 9px;
 }
 
 .chat-input {
   flex: 1;
   min-width: 0;
+}
+
+.chat-textarea {
+  min-height: 48px;
+  max-height: 150px;
+  resize: vertical;
+  line-height: 1.5;
+}
+
+.chat-textarea.is-voice-review {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 3px rgba(20, 114, 83, 0.14);
+}
+
+.chat-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.speech-lang-select {
+  min-height: 42px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--ink);
+  background: var(--surface);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.transcript-review-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--brand);
+  border-radius: 11px;
+  background: var(--brand-light);
+  color: var(--brand-dark);
+  font-size: 12px;
+}
+
+.transcript-review-actions {
+  display: flex;
+  gap: 6px;
 }
 
 .settings-row {
@@ -891,6 +941,17 @@ textarea:focus-visible {
   .chat-form {
     align-items: stretch;
     flex-direction: column;
+  }
+
+  .chat-form-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    width: 100%;
+  }
+
+  .chat-form-actions .speech-lang-select {
+    grid-column: 1 / -1;
+    width: 100%;
   }
 
   .chat-form .button {

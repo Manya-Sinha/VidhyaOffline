@@ -2,9 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { downloadMaterialPdf } from '../api/materials';
 import {
-  convertAudioBlobToWav,
   describeMicError,
   getSpeechCapabilities,
+  pickRecorderMimeType,
+  prepareAudioForTranscription,
+  requestMicStream,
   synthesizeSpeech,
   transcribeAudio,
 } from '../api/speech';
@@ -20,6 +22,16 @@ const textbookSuggestions = [
   'What are the main ideas in this chapter?',
   'Summarize the key terms from this book',
   'Explain this topic with examples from the book',
+];
+
+const defaultSpeechLanguages = [
+  'English',
+  'Hindi',
+  'Hinglish',
+  'Kannada',
+  'Tamil',
+  'Telugu',
+  'Malayalam',
 ];
 
 function formatUniqueSources(sources) {
@@ -51,12 +63,17 @@ function AITutor() {
   } = useStudy();
   const { mode, selectedFilename, messages, draft } = tutor;
   const messagesEndRef = useRef(null);
+  const draftInputRef = useRef(null);
   const [saveMessage, setSaveMessage] = useState('');
   const [actionError, setActionError] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
+  const [isFinalizingRecording, setIsFinalizingRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
+  const [speechLanguage, setSpeechLanguage] = useState(profile.language || 'English');
+  const [transcriptNeedsReview, setTranscriptNeedsReview] = useState(false);
+  const [voiceEngineTag, setVoiceEngineTag] = useState('');
   const [voiceStatus, setVoiceStatus] = useState('');
   const [voiceError, setVoiceError] = useState('');
   const [speechCaps, setSpeechCaps] = useState(null);
@@ -64,23 +81,50 @@ function AITutor() {
   const mediaRecorderRef = useRef(null);
   const streamRef = useRef(null);
   const chunksRef = useRef([]);
+  const stopDelayTimerRef = useRef(null);
   const audioRef = useRef(null);
+  const audioUrlRef = useRef('');
+  const draftRef = useRef(draft);
+  const speechLanguageRef = useRef(speechLanguage);
+
+  useEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
+
+  useEffect(() => {
+    speechLanguageRef.current = speechLanguage;
+  }, [speechLanguage]);
+
+  useEffect(() => {
+    if (profile.language) {
+      setSpeechLanguage(profile.language);
+    }
+  }, [profile.language]);
 
   useEffect(() => {
     getSpeechCapabilities()
       .then((caps) => setSpeechCaps(caps))
       .catch(() => {});
     return () => {
+      if (stopDelayTimerRef.current) {
+        clearTimeout(stopDelayTimerRef.current);
+      }
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => track.stop());
       }
       if (audioRef.current) {
         audioRef.current.pause();
       }
+      if (audioUrlRef.current) {
+        URL.revokeObjectURL(audioUrlRef.current);
+      }
     };
   }, []);
 
-  const langSupport = speechCaps?.languages?.[profile.language];
+  const speechOptions = speechCaps?.languages
+    ? Object.keys(speechCaps.languages)
+    : defaultSpeechLanguages;
+  const langSupport = speechCaps?.languages?.[speechLanguage];
   const ttsSupportedForLang = !speechCaps || (speechCaps.ttsLanguages || []).includes(profile.language);
 
   async function toggleRecording() {
@@ -88,11 +132,23 @@ function AITutor() {
     setVoiceStatus('');
 
     if (isRecording) {
-      try {
-        mediaRecorderRef.current?.stop();
-      } catch {
-        setIsRecording(false);
-      }
+      if (isFinalizingRecording) return;
+      setIsFinalizingRecording(true);
+      setVoiceStatus('Finishing last word…');
+      // Capture trailing ~280ms so clicking Stop does not clip the final syllable.
+      stopDelayTimerRef.current = setTimeout(() => {
+        try {
+          if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+            mediaRecorderRef.current.stop();
+          } else {
+            setIsRecording(false);
+            setIsFinalizingRecording(false);
+          }
+        } catch {
+          setIsRecording(false);
+          setIsFinalizingRecording(false);
+        }
+      }, 280);
       return;
     }
 
@@ -101,11 +157,16 @@ function AITutor() {
       return;
     }
 
+    const activeSpeechLang = speechLanguageRef.current;
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await requestMicStream();
       streamRef.current = stream;
       chunksRef.current = [];
-      const recorder = new MediaRecorder(stream);
+      const preferredMime = pickRecorderMimeType();
+      const recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
       mediaRecorderRef.current = recorder;
 
       recorder.ondataavailable = (event) => {
@@ -116,6 +177,7 @@ function AITutor() {
 
       recorder.onstop = async () => {
         setIsRecording(false);
+        setIsFinalizingRecording(false);
         stream.getTracks().forEach((track) => track.stop());
         streamRef.current = null;
 
@@ -127,13 +189,31 @@ function AITutor() {
         }
 
         setIsTranscribing(true);
-        setVoiceStatus(`Transcribing offline (${profile.language})…`);
+        setVoiceStatus(`Transcribing offline (${activeSpeechLang})…`);
         try {
-          const wavBlob = await convertAudioBlobToWav(recordedBlob);
-          const result = await transcribeAudio(wavBlob, profile.language);
+          const { wavBlob, audioStats } = await prepareAudioForTranscription(recordedBlob);
+          if (audioStats.durationSec < 0.25) {
+            setVoiceStatus('');
+            setVoiceError('Recording was too short. Hold and speak a full phrase before stopping.');
+            return;
+          }
+
+          const startedAt = performance.now();
+          const result = await transcribeAudio(wavBlob, activeSpeechLang);
+          const elapsedSec = ((performance.now() - startedAt) / 1000).toFixed(1);
+
           if (result.text) {
-            setTutorField('draft', draft ? `${draft.trim()} ${result.text}` : result.text);
-            setVoiceStatus(result.warning || 'Speech converted to text. You can edit it before sending.');
+            const existingDraft = draftRef.current.trim();
+            const mergedDraft = existingDraft ? `${existingDraft} ${result.text}` : result.text;
+            setTutorField('draft', mergedDraft);
+            setTranscriptNeedsReview(true);
+            setVoiceEngineTag(
+              result.engine ? `${result.engine} · ${elapsedSec}s` : `${elapsedSec}s`
+            );
+            setVoiceStatus(
+              result.warning || 'Transcript ready. Review or edit your question below, then click Send.'
+            );
+            requestAnimationFrame(() => draftInputRef.current?.focus());
           } else {
             setVoiceStatus('');
             setVoiceError(result.warning || 'No speech detected.');
@@ -146,12 +226,15 @@ function AITutor() {
         }
       };
 
-      recorder.start();
+      // Use a short timeslice so chunks flush continuously and endings are preserved.
+      recorder.start(250);
       setIsRecording(true);
-      setVoiceStatus(`Recording in ${profile.language}… Click Stop when done.`);
+      setVoiceEngineTag('');
+      setVoiceStatus(`Listening in ${activeSpeechLang}… Speak clearly, then click Stop.`);
     } catch (err) {
       setVoiceError(describeMicError(err));
       setIsRecording(false);
+      setIsFinalizingRecording(false);
     }
   }
 
@@ -159,24 +242,39 @@ function AITutor() {
     setVoiceError('');
     if (speakingIndex === index) {
       audioRef.current?.pause();
+      if (audioUrlRef.current) {
+        URL.revokeObjectURL(audioUrlRef.current);
+        audioUrlRef.current = '';
+      }
       setSpeakingIndex(null);
       return;
     }
     if (audioRef.current) {
       audioRef.current.pause();
     }
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = '';
+    }
     setSpeakingIndex(index);
     try {
       const wavBlob = await synthesizeSpeech(text, profile.language);
       const url = URL.createObjectURL(wavBlob);
+      audioUrlRef.current = url;
       const audio = new Audio(url);
       audioRef.current = audio;
       audio.onended = () => {
-        URL.revokeObjectURL(url);
+        if (audioUrlRef.current === url) {
+          URL.revokeObjectURL(url);
+          audioUrlRef.current = '';
+        }
         setSpeakingIndex(null);
       };
       audio.onerror = () => {
-        URL.revokeObjectURL(url);
+        if (audioUrlRef.current === url) {
+          URL.revokeObjectURL(url);
+          audioUrlRef.current = '';
+        }
         setSpeakingIndex(null);
       };
       await audio.play();
@@ -237,7 +335,20 @@ function AITutor() {
 
   function handleSend(event) {
     event.preventDefault();
+    if (!draft.trim()) return;
+    setTranscriptNeedsReview(false);
+    setVoiceStatus('');
+    setVoiceEngineTag('');
     sendTutorMessage(draft);
+  }
+
+  function handleDraftKeyDown(event) {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      if (!isSendingTutor && !isRecording && !isTranscribing && draft.trim() && !(mode === 'textbook' && documents.length === 0)) {
+        handleSend(event);
+      }
+    }
   }
 
   const activeSuggestions = mode === 'textbook' ? textbookSuggestions : generalSuggestions;
@@ -436,33 +547,99 @@ function AITutor() {
             ))}
           </div>
         )}
+        {transcriptNeedsReview && draft.trim() && (
+          <div className="transcript-review-bar" role="status">
+            <span>
+              <strong>Voice transcript ready</strong> — review or edit below before sending
+              {voiceEngineTag ? ` (${voiceEngineTag})` : ''}.
+            </span>
+            <div className="transcript-review-actions">
+              <button
+                type="button"
+                className="button button-secondary refresh-button"
+                disabled={isRecording || isTranscribing}
+                onClick={() => {
+                  setTutorField('draft', '');
+                  setTranscriptNeedsReview(false);
+                  setVoiceStatus('');
+                  setVoiceEngineTag('');
+                  toggleRecording();
+                }}
+              >
+                Re-record
+              </button>
+              <button
+                type="button"
+                className="button button-secondary refresh-button"
+                disabled={isRecording || isTranscribing}
+                onClick={() => {
+                  setTutorField('draft', '');
+                  setTranscriptNeedsReview(false);
+                  setVoiceStatus('');
+                  setVoiceEngineTag('');
+                }}
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+        )}
         <form className="chat-form" onSubmit={handleSend}>
-          <input
-            type="text"
-            placeholder={mode === 'textbook' ? 'Ask a question from your textbook…' : 'Ask your tutor a question…'}
-            className="chat-input"
+          <textarea
+            ref={draftInputRef}
+            rows={transcriptNeedsReview ? 3 : 2}
+            placeholder={mode === 'textbook' ? 'Ask a question from your textbook…' : 'Ask your tutor a question… (Enter to send, Shift+Enter for new line)'}
+            className={`chat-input chat-textarea ${transcriptNeedsReview ? 'is-voice-review' : ''}`}
             value={draft}
-            onChange={(event) => setTutorField('draft', event.target.value)}
+            onChange={(event) => {
+              setTutorField('draft', event.target.value);
+              if (!event.target.value.trim()) {
+                setTranscriptNeedsReview(false);
+              }
+            }}
+            onKeyDown={handleDraftKeyDown}
             disabled={isSendingTutor || isRecording || isTranscribing}
-            aria-label="Ask the AI tutor"
+            aria-label="Ask the AI tutor (editable before sending)"
           />
-          <button
-            type="button"
-            className={`button button-secondary mic-button ${isRecording ? 'is-recording' : ''}`}
-            disabled={isSendingTutor || isTranscribing || (speechCaps && !speechCaps.sttAvailable)}
-            onClick={toggleRecording}
-            aria-pressed={isRecording}
-            title={`Voice input (${profile.language})`}
-          >
-            {isRecording ? '■ Stop' : isTranscribing ? '…' : '🎤 Speak'}
-          </button>
-          <button
-            className="button"
-            type="submit"
-            disabled={isSendingTutor || isRecording || isTranscribing || !draft.trim() || (mode === 'textbook' && documents.length === 0)}
-          >
-            {isSendingTutor ? 'Sending…' : 'Send'}
-          </button>
+          <div className="chat-form-actions">
+            <select
+              className="speech-lang-select"
+              value={speechLanguage}
+              onChange={(event) => setSpeechLanguage(event.target.value)}
+              disabled={isRecording || isTranscribing}
+              aria-label="Voice input language"
+              title="Voice input language"
+            >
+              {speechOptions.map((lang) => (
+                <option key={lang} value={lang}>
+                  Mic: {lang}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className={`button button-secondary mic-button ${isRecording ? 'is-recording' : ''}`}
+              disabled={isSendingTutor || isTranscribing || isFinalizingRecording || (speechCaps && !speechCaps.sttAvailable)}
+              onClick={toggleRecording}
+              aria-pressed={isRecording}
+              title={`Voice input (${speechLanguage})`}
+            >
+              {isFinalizingRecording
+                ? 'Saving…'
+                : isRecording
+                  ? '■ Stop'
+                  : isTranscribing
+                    ? 'Transcribing…'
+                    : '🎤 Speak'}
+            </button>
+            <button
+              className="button"
+              type="submit"
+              disabled={isSendingTutor || isRecording || isTranscribing || !draft.trim() || (mode === 'textbook' && documents.length === 0)}
+            >
+              {isSendingTutor ? 'Sending…' : 'Send'}
+            </button>
+          </div>
         </form>
         <p className="privacy-note">All retrieval and AI answers run locally offline on this computer.</p>
       </section>

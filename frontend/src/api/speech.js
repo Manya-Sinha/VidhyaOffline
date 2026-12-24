@@ -1,5 +1,8 @@
 import { requestJson } from './http';
 
+const TARGET_SAMPLE_RATE = 16000;
+const EDGE_SILENCE_SAMPLES = Math.round(0.18 * TARGET_SAMPLE_RATE);
+
 export async function getSpeechCapabilities() {
   return requestJson('/api/speech/capabilities');
 }
@@ -39,13 +42,46 @@ export async function synthesizeSpeech(text, language = 'English') {
   return response.blob();
 }
 
+export async function requestMicStream() {
+  const preferredConstraints = {
+    audio: {
+      channelCount: 1,
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+      sampleRate: { ideal: TARGET_SAMPLE_RATE },
+    },
+  };
+  try {
+    return await navigator.mediaDevices.getUserMedia(preferredConstraints);
+  } catch (err) {
+    if (err?.name === 'OverconstrainedError' || err?.name === 'TypeError') {
+      return navigator.mediaDevices.getUserMedia({ audio: true });
+    }
+    throw err;
+  }
+}
+
+export function pickRecorderMimeType() {
+  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+    return '';
+  }
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/ogg;codecs=opus',
+    'audio/mp4',
+  ];
+  return candidates.find((type) => MediaRecorder.isTypeSupported(type)) || '';
+}
+
 function writeAscii(view, offset, str) {
   for (let i = 0; i < str.length; i += 1) {
     view.setUint8(offset + i, str.charCodeAt(i));
   }
 }
 
-function encodeMonoWav(samples, sampleRate = 16000) {
+function encodeMonoWav(samples, sampleRate = TARGET_SAMPLE_RATE) {
   const buffer = new ArrayBuffer(44 + samples.length * 2);
   const view = new DataView(buffer);
   writeAscii(view, 0, 'RIFF');
@@ -71,7 +107,67 @@ function encodeMonoWav(samples, sampleRate = 16000) {
   return new Blob([buffer], { type: 'audio/wav' });
 }
 
-export async function convertAudioBlobToWav(blob) {
+function preprocessSamples(rawSamples) {
+  const length = rawSamples.length;
+  if (!length) {
+    return {
+      samples: new Float32Array(0),
+      stats: { durationSec: 0, peak: 0, rms: 0, clipped: false, tooQuiet: true },
+    };
+  }
+
+  let sum = 0;
+  let rawPeak = 0;
+  let clippedSamples = 0;
+  for (let i = 0; i < length; i += 1) {
+    const val = rawSamples[i];
+    sum += val;
+    const abs = Math.abs(val);
+    if (abs > rawPeak) rawPeak = abs;
+    if (abs >= 0.99) clippedSamples += 1;
+  }
+  const dcOffset = sum / length;
+
+  let peak = 0;
+  let sqSum = 0;
+  const centered = new Float32Array(length);
+  for (let i = 0; i < length; i += 1) {
+    const s = rawSamples[i] - dcOffset;
+    centered[i] = s;
+    const abs = Math.abs(s);
+    if (abs > peak) peak = abs;
+    sqSum += s * s;
+  }
+  const rms = Math.sqrt(sqSum / length);
+  const clipped = clippedSamples / length > 0.001 || clippedSamples >= 32;
+  const tooQuiet = peak < 0.012 || rms < 0.0015;
+
+  let gain = 1;
+  if (peak > 1e-4 && peak < 0.5) {
+    gain = Math.min(4, 0.707 / peak);
+  } else if (peak > 0.98) {
+    gain = 0.95 / peak;
+  }
+
+  const padded = new Float32Array(length + EDGE_SILENCE_SAMPLES * 2);
+  for (let i = 0; i < length; i += 1) {
+    const scaled = centered[i] * gain;
+    padded[EDGE_SILENCE_SAMPLES + i] = Math.max(-1, Math.min(1, scaled));
+  }
+
+  return {
+    samples: padded,
+    stats: {
+      durationSec: Number((length / TARGET_SAMPLE_RATE).toFixed(2)),
+      peak: Number(rawPeak.toFixed(4)),
+      rms: Number(rms.toFixed(4)),
+      clipped,
+      tooQuiet,
+    },
+  };
+}
+
+export async function prepareAudioForTranscription(blob) {
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   if (!AudioCtx) {
     throw new Error('This browser does not support offline audio decoding.');
@@ -80,18 +176,26 @@ export async function convertAudioBlobToWav(blob) {
   const audioCtx = new AudioCtx();
   try {
     const decoded = await audioCtx.decodeAudioData(arrayBuffer);
-    const targetRate = 16000;
-    const frameCount = Math.max(1, Math.ceil(decoded.duration * targetRate));
-    const offlineCtx = new OfflineAudioContext(1, frameCount, targetRate);
+    const frameCount = Math.max(1, Math.ceil(decoded.duration * TARGET_SAMPLE_RATE));
+    const offlineCtx = new OfflineAudioContext(1, frameCount, TARGET_SAMPLE_RATE);
     const source = offlineCtx.createBufferSource();
     source.buffer = decoded;
     source.connect(offlineCtx.destination);
     source.start(0);
     const rendered = await offlineCtx.startRendering();
-    return encodeMonoWav(rendered.getChannelData(0), targetRate);
+    const { samples, stats } = preprocessSamples(rendered.getChannelData(0));
+    return {
+      wavBlob: encodeMonoWav(samples, TARGET_SAMPLE_RATE),
+      audioStats: stats,
+    };
   } finally {
     audioCtx.close().catch(() => {});
   }
+}
+
+export async function convertAudioBlobToWav(blob) {
+  const { wavBlob } = await prepareAudioForTranscription(blob);
+  return wavBlob;
 }
 
 export function describeMicError(err) {

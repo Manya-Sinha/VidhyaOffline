@@ -13,6 +13,7 @@ sentence-transformers
 lancedb
 pyarrow
 faster-whisper
+sherpa-onnx
 pyttsx3
 numpy
 scipy
