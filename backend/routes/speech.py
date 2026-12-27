@@ -1,5 +1,6 @@
 import gc
 import io
+import json
 import os
 import tempfile
 import threading
@@ -21,8 +22,10 @@ router = APIRouter()
 TARGET_SAMPLE_RATE = 16000
 EDGE_PAD_SAMPLES = int(0.25 * TARGET_SAMPLE_RATE)
 STT_MODEL_DIR = PROJECT_ROOT / "backend" / "models" / "faster-whisper-base"
+INDICCONFORMER_MULTILINGUAL_DIR = PROJECT_ROOT / "backend" / "models" / "indic-conformer-600m-multilingual-onnx"
 INDICCONFORMER_DIR = PROJECT_ROOT / "backend" / "models" / "indicconformer"
 PIPER_MODEL_DIR = PROJECT_ROOT / "backend" / "models" / "piper"
+CTC_BLANK_GLOBAL_ID = 5632
 
 LANGUAGE_SUPPORT: dict[str, dict[str, Any]] = {
     "English": {"code": "en", "indic": None, "stt": "supported", "tts": True, "note": ""},
@@ -71,6 +74,7 @@ _WHISPER_PROMPTS: dict[str, str] = {
 
 _stt_lock = threading.Lock()
 _whisper_model = None
+_multilingual_indic: dict[str, Any] | None = None
 _indic_recognizers: dict[str, Any] = {}
 _tts_lock = threading.Lock()
 _piper_voices: dict[str, Any] = {}
@@ -111,8 +115,33 @@ class TtsRequest(BaseModel):
     language: str = "English"
 
 
+def _load_multilingual_indic_languages() -> dict[str, dict[str, Any]]:
+    lang_file = INDICCONFORMER_MULTILINGUAL_DIR / "languages.json"
+    if not lang_file.is_file():
+        return {}
+    try:
+        data = json.loads(lang_file.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _is_multilingual_indic_ready(lang_code: str | None = None) -> bool:
+    required = (
+        INDICCONFORMER_MULTILINGUAL_DIR / "encoder.onnx",
+        INDICCONFORMER_MULTILINGUAL_DIR / "ctc_decoder.onnx",
+        INDICCONFORMER_MULTILINGUAL_DIR / "languages.json",
+        INDICCONFORMER_MULTILINGUAL_DIR / "mel_filters.f32",
+    )
+    if not all(p.is_file() for p in required):
+        return False
+    if lang_code is None:
+        return True
+    return lang_code in _load_multilingual_indic_languages()
+
+
 def _resolve_indic_files(lang_code: str) -> tuple[Path, Path] | None:
-    """Return (model.int8.onnx, tokens.txt) for an installed IndicConformer language."""
+    """Return (model.int8.onnx, tokens.txt) for a legacy per-language IndicConformer fallback."""
     lang_dir = INDICCONFORMER_DIR / lang_code
     model_path = lang_dir / "model.int8.onnx"
     if not model_path.is_file():
@@ -124,21 +153,25 @@ def _resolve_indic_files(lang_code: str) -> tuple[Path, Path] | None:
 
 
 def _installed_indic_codes() -> list[str]:
-    codes: list[str] = []
-    if not INDICCONFORMER_DIR.is_dir():
-        return codes
-    for child in sorted(INDICCONFORMER_DIR.iterdir()):
-        if child.is_dir() and _resolve_indic_files(child.name) is not None:
-            codes.append(child.name)
-    return codes
+    codes: set[str] = set()
+    if _is_multilingual_indic_ready():
+        codes.update(_load_multilingual_indic_languages().keys())
+    if INDICCONFORMER_DIR.is_dir():
+        for child in sorted(INDICCONFORMER_DIR.iterdir()):
+            if child.is_dir() and _resolve_indic_files(child.name) is not None:
+                codes.add(child.name)
+    return sorted(codes)
 
 
 def _evict_other_stt_models(keep: str) -> None:
     """Keep only one STT model family resident in RAM so 4-8 GB laptops stay within budget alongside Ollama."""
-    global _whisper_model
+    global _whisper_model, _multilingual_indic
     evicted = False
     if keep != "whisper" and _whisper_model is not None:
         _whisper_model = None
+        evicted = True
+    if keep != "indic_multilingual" and _multilingual_indic is not None:
+        _multilingual_indic = None
         evicted = True
     for code in list(_indic_recognizers.keys()):
         if f"indic:{code}" != keep:
@@ -269,6 +302,119 @@ def _preprocess_audio_for_stt(audio: np.ndarray) -> tuple[np.ndarray, dict[str, 
     return padded, stats
 
 
+def _get_multilingual_indic() -> dict[str, Any] | None:
+    global _multilingual_indic
+    if _multilingual_indic is not None:
+        return _multilingual_indic
+    if not _is_multilingual_indic_ready():
+        return None
+
+    import onnxruntime as ort
+
+    _evict_other_stt_models(keep="indic_multilingual")
+    threads = min(4, max(2, os.cpu_count() or 2))
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = threads
+
+    enc_sess = ort.InferenceSession(
+        str(INDICCONFORMER_MULTILINGUAL_DIR / "encoder.onnx"),
+        sess_options=opts,
+        providers=["CPUExecutionProvider"],
+    )
+    ctc_sess = ort.InferenceSession(
+        str(INDICCONFORMER_MULTILINGUAL_DIR / "ctc_decoder.onnx"),
+        sess_options=opts,
+        providers=["CPUExecutionProvider"],
+    )
+    langs_meta = _load_multilingual_indic_languages()
+
+    mel_raw = np.fromfile(str(INDICCONFORMER_MULTILINGUAL_DIR / "mel_filters.f32"), dtype=np.float32)
+    mel_257_80 = mel_raw.reshape(257, 80)
+    if mel_257_80[:30, 0].sum() > mel_257_80[-30:, 0].sum() and mel_257_80[-60:, -1].sum() > mel_257_80[:30, -1].sum():
+        fb_257_80 = mel_257_80
+    else:
+        fb_257_80 = mel_raw.reshape(80, 257).T
+
+    win_400 = np.hanning(400).astype(np.float32)
+    pad_left = (512 - 400) // 2
+    win_512 = np.zeros(512, dtype=np.float32)
+    win_512[pad_left : pad_left + 400] = win_400
+
+    _multilingual_indic = {
+        "enc_sess": enc_sess,
+        "ctc_sess": ctc_sess,
+        "enc_audio_key": enc_sess.get_inputs()[0].name,
+        "enc_len_key": enc_sess.get_inputs()[1].name,
+        "ctc_in_key": ctc_sess.get_inputs()[0].name,
+        "langs_meta": langs_meta,
+        "fb_257_80": fb_257_80,
+        "win_512": win_512,
+    }
+    return _multilingual_indic
+
+
+def _extract_nemo_mel_features(
+    audio: np.ndarray,
+    fb_257_80: np.ndarray,
+    win_512: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Match AI4Bharat IndicConformer NeMo 80-bin log-mel preprocessing without PyTorch."""
+    x = audio.astype(np.float32)
+    if len(x) > 1:
+        x = np.concatenate([[x[0]], x[1:] - np.float32(0.97) * x[:-1]])
+    x = np.pad(x, (256, 256), mode="reflect")
+    hop = 160
+    n_frames = 1 + (len(x) - 512) // hop
+    strides = (x.strides[0] * hop, x.strides[0])
+    frames = np.lib.stride_tricks.as_strided(x, shape=(n_frames, 512), strides=strides).copy()
+    frames *= win_512[None, :]
+    spec = np.fft.rfft(frames, n=512, axis=1)
+    power = (spec.real ** 2 + spec.imag ** 2).astype(np.float32)
+    mel = np.log((power @ fb_257_80) + np.float32(2.0 ** -24))
+    mean = mel.mean(axis=0, keepdims=True)
+    std = mel.std(axis=0, ddof=0, keepdims=True)
+    mel = (mel - mean) / (std + np.float32(1e-5))
+    feat = mel.T[None, :, :].astype(np.float32)
+    sig_len = np.array([feat.shape[2]], dtype=np.int64)
+    return feat, sig_len
+
+
+def _transcribe_with_multilingual_indic(audio: np.ndarray, lang_code: str) -> str | None:
+    bundle = _get_multilingual_indic()
+    if bundle is None:
+        return None
+    meta = bundle["langs_meta"].get(lang_code)
+    if not meta:
+        return None
+
+    feat, sig_len = _extract_nemo_mel_features(audio, bundle["fb_257_80"], bundle["win_512"])
+    if feat.shape[2] < 1:
+        return ""
+    enc_out = bundle["enc_sess"].run(
+        None,
+        {bundle["enc_audio_key"]: feat, bundle["enc_len_key"]: sig_len},
+    )[0]
+    logits = bundle["ctc_sess"].run(None, {bundle["ctc_in_key"]: enc_out})[0]
+
+    ids = meta["ids"]
+    tokens = meta["tokens"]
+    pred_idx = np.argmax(logits[0][:, ids], axis=-1).tolist()
+    blank_indices = {
+        i
+        for i, (gid, tok) in enumerate(zip(ids, tokens))
+        if gid == CTC_BLANK_GLOBAL_ID or tok in ("<blk>", "")
+    }
+    pieces: list[str] = []
+    prev: int | None = None
+    for idx in pred_idx:
+        if idx != prev and idx not in blank_indices:
+            tok = tokens[idx]
+            if tok != "<unk>":
+                pieces.append(tok)
+        prev = idx
+    return "".join(pieces).replace("\u2581", " ").strip()
+
+
 def _transcribe_with_indicconformer(audio: np.ndarray, lang_code: str) -> str | None:
     recognizer = _get_indic_recognizer(lang_code)
     if recognizer is None:
@@ -349,6 +495,7 @@ def _find_tts_voice_for_language(voices: list[dict[str, Any]], language: str) ->
 @router.get("/api/speech/capabilities")
 async def speech_capabilities():
     whisper_ready = (STT_MODEL_DIR / "model.bin").is_file()
+    multilingual_ready = _is_multilingual_indic_ready()
     indic_codes = _installed_indic_codes()
     stt_ready = whisper_ready or len(indic_codes) > 0
 
@@ -358,8 +505,14 @@ async def speech_capabilities():
         has_indic = bool(indic_code and indic_code in indic_codes)
         stt_level = "supported" if (lang == "English" or has_indic or info["stt"] == "supported") else info["stt"]
         note = info["note"]
-        if has_indic and lang in {"Kannada", "Tamil", "Telugu", "Malayalam"}:
-            note = "Using local AI4Bharat IndicConformer (ONNX int8); review the transcribed text before sending."
+        if has_indic and lang == "Hinglish" and multilingual_ready:
+            note = "Using local AI4Bharat IndicConformer Multilingual (ONNX int8); mixed English words appear in Devanagari, so review or edit before sending."
+        elif has_indic and lang in {"Kannada", "Tamil", "Telugu", "Malayalam"}:
+            note = (
+                "Using local AI4Bharat IndicConformer Multilingual (ONNX int8); review the transcribed text before sending."
+                if multilingual_ready
+                else "Using local AI4Bharat IndicConformer (ONNX int8); review the transcribed text before sending."
+            )
         languages_payload[lang] = {
             "code": info["code"],
             "stt": stt_level,
@@ -367,6 +520,10 @@ async def speech_capabilities():
         }
 
     voices = _list_local_tts_voices()
+    installed_piper_packs: list[str] = []
+    if PIPER_MODEL_DIR.is_dir():
+        installed_piper_packs = sorted(p.stem for p in PIPER_MODEL_DIR.glob("*.onnx"))
+
     tts_languages = [
         lang
         for lang, info in LANGUAGE_SUPPORT.items()
@@ -377,15 +534,22 @@ async def speech_capabilities():
         )
     ]
     tts_engines = []
-    if _resolve_piper_voice_path("hi") is not None:
-        tts_engines.append("Piper neural Hindi TTS (hi_IN-rohan-medium)")
+    if installed_piper_packs:
+        tts_engines.append(f"Piper optional offline TTS ({', '.join(installed_piper_packs)})")
     if voices:
         tts_engines.append("Windows SAPI5 (pyttsx3)")
-    primary_engine = (
-        "AI4Bharat IndicConformer (sherpa-onnx int8) + faster-whisper-base (int8)"
-        if indic_codes and whisper_ready
-        else ("AI4Bharat IndicConformer (sherpa-onnx int8)" if indic_codes else "faster-whisper-base (offline CPU int8)")
-    )
+
+    if multilingual_ready and whisper_ready:
+        primary_engine = "AI4Bharat IndicConformer 600M Multilingual (ONNX int8) + faster-whisper-base (int8)"
+    elif multilingual_ready:
+        primary_engine = "AI4Bharat IndicConformer 600M Multilingual (ONNX int8)"
+    elif indic_codes and whisper_ready:
+        primary_engine = "AI4Bharat IndicConformer (sherpa-onnx int8) + faster-whisper-base (int8)"
+    elif indic_codes:
+        primary_engine = "AI4Bharat IndicConformer (sherpa-onnx int8)"
+    else:
+        primary_engine = "faster-whisper-base (offline CPU int8)"
+
     return {
         "sttAvailable": stt_ready,
         "sttEngine": primary_engine,
@@ -393,6 +557,7 @@ async def speech_capabilities():
         "indicLanguages": indic_codes,
         "languages": languages_payload,
         "ttsAvailable": len(tts_languages) > 0,
+        "ttsOptional": True,
         "ttsLanguages": tts_languages,
         "ttsEngine": " + ".join(tts_engines) if tts_engines else None,
     }
@@ -439,8 +604,20 @@ async def transcribe_speech(
     used_fallback = False
     indic_error: str | None = None
 
+    has_multi = bool(indic_code and _is_multilingual_indic_ready(indic_code))
+    has_legacy = bool(indic_code and _resolve_indic_files(indic_code) is not None)
+
     with _stt_lock:
-        if indic_code and _resolve_indic_files(indic_code) is not None:
+        if has_multi:
+            try:
+                multi_text = _transcribe_with_multilingual_indic(audio, indic_code)
+                if multi_text is not None:
+                    transcript = multi_text
+                    engine_used = f"indicconformer-multilingual-{indic_code} (ONNX int8)"
+            except Exception as exc:
+                indic_error = str(exc)
+
+        if not transcript and has_legacy:
             try:
                 indic_text = _transcribe_with_indicconformer(audio, indic_code)
                 if indic_text is not None:
@@ -452,7 +629,7 @@ async def transcribe_speech(
         # Fall back to tuned faster-whisper-base if IndicConformer isn't installed, errored, or returned empty.
         if not transcript:
             try:
-                if indic_code and _resolve_indic_files(indic_code) is not None:
+                if has_multi or has_legacy:
                     used_fallback = True
                 transcript = _transcribe_with_whisper(audio, lang_code, audio_stats["peak"])
                 engine_used = "faster-whisper-base (int8)"
@@ -474,14 +651,14 @@ async def transcribe_speech(
     if not transcript:
         warnings.append("Could not recognize clear speech. Please try again.")
     elif lang_info["note"]:
-        if not (indic_code and _resolve_indic_files(indic_code) is not None and lang_info["stt"] == "limited"):
+        if not ((has_multi or has_legacy) and lang_info["stt"] == "limited"):
             warnings.append(lang_info["note"])
         else:
-            warnings.append("Transcribed with local AI4Bharat IndicConformer; review before sending.")
+            warnings.append("Transcribed with local AI4Bharat IndicConformer Multilingual (ONNX int8); review before sending.")
 
     support_level = (
         "supported"
-        if (lang_info["stt"] == "supported" or (indic_code and _resolve_indic_files(indic_code) is not None))
+        if (lang_info["stt"] == "supported" or has_multi or has_legacy)
         else lang_info["stt"]
     )
     return {
@@ -521,8 +698,8 @@ async def synthesize_speech(req: TtsRequest):
         raise HTTPException(
             status_code=422,
             detail=(
-                f"No local offline text-to-speech voice is installed on this computer for {req.language}. "
-                "Local English (SAPI5) and Hindi (Piper) speech output are supported when installed."
+                f"No optional offline read-aloud voice pack is installed for {req.language}. "
+                "Showing text only."
             ),
         )
 

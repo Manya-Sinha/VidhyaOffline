@@ -106,6 +106,17 @@ function AITutor() {
   }, [speechLanguage]);
 
   useEffect(() => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      setSpeakingIndex(null);
+    }
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      audioUrlRef.current = '';
+    }
+  }, [profile.language]);
+
+  useEffect(() => {
     if (profile.language) {
       setSpeechLanguage(profile.language);
     }
@@ -135,7 +146,9 @@ function AITutor() {
     ? Object.keys(speechCaps.languages)
     : defaultSpeechLanguages;
   const langSupport = speechCaps?.languages?.[speechLanguage];
-  const ttsSupportedForLang = !speechCaps || (speechCaps.ttsLanguages || []).includes(profile.language);
+  const ttsSupportedForLang = Boolean(
+    speechCaps && (speechCaps.ttsLanguages || []).includes(profile.language)
+  );
 
   async function toggleRecording() {
     setVoiceError('');
@@ -559,6 +572,11 @@ function AITutor() {
         {voiceStatus && <p className="status-message" role="status">{voiceStatus}</p>}
         {!voiceStatus && langSupport?.note && (
           <p className="result-meta" style={{ marginTop: 0 }}>{langSupport.note}</p>
+        )}
+        {speechCaps && !ttsSupportedForLang && (
+          <p className="result-meta" style={{ marginTop: 0 }}>
+            Text-only mode: no offline read-aloud voice pack is installed for {profile.language} (voice packs are optional).
+          </p>
         )}
         {saveMessage && (
           <p className="status-message" role="status">
