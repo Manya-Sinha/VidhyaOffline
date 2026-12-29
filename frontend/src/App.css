@@ -2100,3 +2100,125 @@ textarea:focus-visible {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+.trend-chart {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(54px, 1fr));
+  gap: 10px;
+  align-items: end;
+  padding-top: 10px;
+}
+
+.trend-bar-col {
+  display: grid;
+  gap: 6px;
+  justify-items: center;
+}
+
+.trend-pct {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.trend-track {
+  width: 100%;
+  max-width: 36px;
+  height: 110px;
+  display: flex;
+  align-items: flex-end;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+}
+
+.trend-fill {
+  width: 100%;
+  border-radius: 6px;
+  background: var(--brand);
+  transition: height 200ms ease;
+}
+
+.trend-fill.is-strong {
+  background: #16a34a;
+}
+
+.trend-fill.is-mid {
+  background: #d97706;
+}
+
+.trend-fill.is-weak {
+  background: #dc2626;
+}
+
+.trend-label {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.weak-topics-grid {
+  display: grid;
+  gap: 12px;
+}
+
+.weak-topic-card {
+  display: grid;
+  gap: 10px;
+  padding: 15px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-soft);
+}
+
+.weak-topic-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.weak-topic-head h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.accuracy-bar {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+
+.accuracy-bar-fill.is-weak {
+  height: 100%;
+  border-radius: 999px;
+  background: #d97706;
+}
+
+.missed-sample-list {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.dashboard-split {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+@media (max-width: 820px) {
+  .dashboard-split {
+    grid-template-columns: 1fr;
+  }
+}

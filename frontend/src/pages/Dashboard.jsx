@@ -1,5 +1,7 @@
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { getActivity } from '../api/preferences';
+import { getLearningProgress } from '../api/progress';
 import { useStudy } from '../context/StudyContext';
 
 const studyTools = [
@@ -9,15 +11,31 @@ const studyTools = [
   { title: 'Quiz Generator', description: 'Practice with questions from your books.', path: '/quiz-generator', icon: '?' },
   { title: 'Flashcards', description: 'Review important ideas with quick cards.', path: '/flashcards', icon: '▣' },
   { title: 'Mind Maps', description: 'Explore interactive concept maps with explanations.', path: '/mind-maps', icon: '◈' },
+  { title: 'Progress', description: 'Track quiz scores and revise weak topics.', path: '/progress', icon: '↗' },
   { title: 'Preferences', description: 'Choose your AI response language and theme.', path: '/settings', icon: '⚙' },
 ];
 
 function Dashboard() {
-  const { documents, isLoadingBooks, booksError: error, profile, srsStats } = useStudy();
+  const { documents, isLoadingBooks, booksError: error, profile, srsStats, quizAttempts } = useStudy();
   const bookCount = isLoadingBooks ? null : documents.length;
   const activity = getActivity();
   const questionCount = activity.filter((item) => item.kind === 'question').length;
-  const quizCount = activity.filter((item) => item.kind === 'quiz').length;
+  const quizCount = Math.max(quizAttempts.length, activity.filter((item) => item.kind === 'quiz').length);
+  const [weakTopics, setWeakTopics] = useState([]);
+
+  useEffect(() => {
+    let active = true;
+    getLearningProgress()
+      .then((res) => {
+        if (active && Array.isArray(res?.weakTopics)) {
+          setWeakTopics(res.weakTopics.slice(0, 3));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [quizAttempts.length]);
 
   return (
     <div className="page dashboard">
@@ -66,6 +84,29 @@ function Dashboard() {
         </div>
         {error && <p className="error-message" role="status">{error}</p>}
       </section>
+
+      {weakTopics.length > 0 && (
+        <section className="panel" aria-labelledby="dash-weak-heading">
+          <div className="section-heading">
+            <div>
+              <h2 className="panel-title" id="dash-weak-heading">Topics to revise</h2>
+              <p className="panel-copy">Based on your saved quiz attempts.</p>
+            </div>
+            <Link className="button button-secondary refresh-button" to="/progress">View Progress Dashboard →</Link>
+          </div>
+          <ul className="activity-list">
+            {weakTopics.map((topic) => (
+              <li key={topic.key}>
+                <span className="activity-dot" aria-hidden="true" />
+                <span>
+                  <strong>{topic.topic}</strong> ({topic.filename}) · {topic.correct}/{topic.total} correct
+                </span>
+                <span className="srs-pill srs-pill-learning">{topic.accuracy}% accuracy</span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       <section aria-labelledby="tools-heading">
         <div className="section-heading">
