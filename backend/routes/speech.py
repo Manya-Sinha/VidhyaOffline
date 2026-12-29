@@ -21,7 +21,11 @@ router = APIRouter()
 
 TARGET_SAMPLE_RATE = 16000
 EDGE_PAD_SAMPLES = int(0.25 * TARGET_SAMPLE_RATE)
-STT_MODEL_DIR = PROJECT_ROOT / "backend" / "models" / "faster-whisper-base"
+INDIC_MAX_CHUNK_SECONDS = 18.0
+INDIC_MIN_CHUNK_SECONDS = 10.0
+STT_SMALL_MODEL_DIR = PROJECT_ROOT / "backend" / "models" / "faster-whisper-small"
+STT_BASE_MODEL_DIR = PROJECT_ROOT / "backend" / "models" / "faster-whisper-base"
+STT_MODEL_DIR = STT_BASE_MODEL_DIR
 INDICCONFORMER_MULTILINGUAL_DIR = PROJECT_ROOT / "backend" / "models" / "indic-conformer-600m-multilingual-onnx"
 INDICCONFORMER_DIR = PROJECT_ROOT / "backend" / "models" / "indicconformer"
 PIPER_MODEL_DIR = PROJECT_ROOT / "backend" / "models" / "piper"
@@ -69,8 +73,10 @@ LANGUAGE_SUPPORT: dict[str, dict[str, Any]] = {
 
 _WHISPER_PROMPTS: dict[str, str] = {
     "hi": "स्कूल प्रश्न: विज्ञान, गणित, इतिहास, प्रकाश संश्लेषण, कोशिका, परमाणु, संविधान।",
-    "en": "School student question on science, mathematics, history, geography, computer science.",
+    "en": "School student question on science, mathematics, history, geography, photosynthesis, quadratic equations, computer science.",
 }
+
+_whisper_model_label = "faster-whisper-base (int8)"
 
 _stt_lock = threading.Lock()
 _whisper_model = None
@@ -181,14 +187,23 @@ def _evict_other_stt_models(keep: str) -> None:
         gc.collect()
 
 
+def _resolve_whisper_model_dir() -> tuple[Path | None, str]:
+    if (STT_SMALL_MODEL_DIR / "model.bin").is_file():
+        return STT_SMALL_MODEL_DIR, "faster-whisper-small (int8)"
+    if (STT_BASE_MODEL_DIR / "model.bin").is_file():
+        return STT_BASE_MODEL_DIR, "faster-whisper-base (int8)"
+    return None, "faster-whisper-base (int8)"
+
+
 def _get_whisper_model():
-    global _whisper_model
-    if _whisper_model is not None:
+    global _whisper_model, _whisper_model_label
+    model_dir, label = _resolve_whisper_model_dir()
+    if _whisper_model is not None and _whisper_model_label == label:
         return _whisper_model
 
-    if not (STT_MODEL_DIR / "model.bin").is_file():
+    if model_dir is None:
         raise RuntimeError(
-            "Local offline Whisper fallback model is not installed at backend/models/faster-whisper-base."
+            "Local offline Whisper fallback model is not installed at backend/models/faster-whisper-small or faster-whisper-base."
         )
 
     _evict_other_stt_models(keep="whisper")
@@ -196,12 +211,15 @@ def _get_whisper_model():
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
     from faster_whisper import WhisperModel
 
+    threads = min(4, max(2, os.cpu_count() or 2))
     _whisper_model = WhisperModel(
-        str(STT_MODEL_DIR),
+        str(model_dir),
         device="cpu",
         compute_type="int8",
+        cpu_threads=threads,
         local_files_only=True,
     )
+    _whisper_model_label = label
     return _whisper_model
 
 
@@ -262,9 +280,17 @@ def _decode_wav_to_16k_mono(wav_bytes: bytes) -> np.ndarray:
 
 
 def _preprocess_audio_for_stt(audio: np.ndarray) -> tuple[np.ndarray, dict[str, Any]]:
-    """Measure clipping/volume, remove DC offset, gently normalize quiet mic audio, and pad edges."""
+    """Measure clipping/noise floor, remove DC offset, trim dead silence, normalize, and pad edges."""
     if len(audio) == 0:
-        return audio, {"durationSec": 0.0, "peak": 0.0, "rms": 0.0, "clipped": False, "tooQuiet": True}
+        return audio, {
+            "durationSec": 0.0,
+            "peak": 0.0,
+            "rms": 0.0,
+            "snrRatio": 0.0,
+            "clipped": False,
+            "tooQuiet": True,
+            "hasSpeech": False,
+        }
 
     raw = audio.astype(np.float32)
     duration_sec = round(len(raw) / TARGET_SAMPLE_RATE, 2)
@@ -275,29 +301,74 @@ def _preprocess_audio_for_stt(audio: np.ndarray) -> tuple[np.ndarray, dict[str, 
     centered_peak = float(np.max(np.abs(centered)))
     rms = float(np.sqrt(np.mean(np.square(centered))))
 
+    frame = int(0.02 * TARGET_SAMPLE_RATE)
+    n_frames = len(centered) // frame
+    snr_ratio = 0.0
+    active_ratio = 0.0
+    has_speech = centered_peak >= 1e-4
+    rms_frames = None
+
+    if n_frames >= 3:
+        frames = centered[: n_frames * frame].reshape(n_frames, frame)
+        rms_frames = np.sqrt(np.mean(frames * frames, axis=1))
+        noise_floor = max(1e-6, float(np.percentile(rms_frames, 20)))
+        p95 = float(np.percentile(rms_frames, 95))
+        snr_ratio = p95 / noise_floor
+        # Measure modulation relative to recording scale so ultra-quiet real speech isn't dropped.
+        rel_thresh = max(p95 * 0.08, noise_floor * 2.2)
+        active = rms_frames > rel_thresh
+        active_ratio = float(np.mean(active))
+        # Reject steady fan hum / 60Hz tone / flat static before CTC hallucinations occur.
+        if (snr_ratio < 1.35 and active_ratio < 0.02 and p95 < 0.02) or centered_peak < 1e-4:
+            has_speech = False
+
     clipped = clip_ratio > 0.001 or int(np.sum(np.abs(raw) >= 0.99)) >= 32
     too_quiet = centered_peak < 0.012 or rms < 0.0015
 
-    # Normalize quiet recordings up toward -3 dBFS (capped at 4x gain) and trim peaks just below clipping.
+    # Normalize quiet clean speech up toward -3 dBFS without over-amplifying low-SNR noise.
     normalized = centered
-    if centered_peak > 1e-4:
-        target_peak = 0.707
-        if centered_peak < 0.5:
-            gain = min(4.0, target_peak / centered_peak)
-            normalized = np.clip(centered * gain, -1.0, 1.0)
-        elif centered_peak > 0.98:
-            normalized = np.clip(centered * (0.95 / centered_peak), -1.0, 1.0)
+    if centered_peak > 1e-4 and centered_peak < 0.5:
+        if snr_ratio >= 5.0:
+            max_gain = 64.0
+        elif snr_ratio >= 2.5:
+            max_gain = 8.0
+        else:
+            max_gain = 4.0
+        gain = min(max_gain, 0.707 / centered_peak)
+        normalized = np.clip(centered * gain, -1.0, 1.0)
+    elif centered_peak > 0.98:
+        normalized = np.clip(centered * (0.95 / centered_peak), -1.0, 1.0)
 
-    # Pad 250ms silence at start/end so VAD and CTC/Whisper do not clip boundary syllables.
+    # Trim only extended dead digital silence (>0.4s) after normalization so quiet syllables aren't clipped.
+    if has_speech and len(normalized) > TARGET_SAMPLE_RATE and n_frames >= 3:
+        norm_frames = normalized[: n_frames * frame].reshape(n_frames, frame)
+        norm_rms = np.sqrt(np.mean(norm_frames * norm_frames, axis=1))
+        norm_peak = float(np.max(np.abs(normalized)))
+        sil_thresh = max(0.0015, norm_peak * 0.01)
+        speech_idx = np.flatnonzero(norm_rms > sil_thresh)
+        if speech_idx.size > 0:
+            margin = int(0.4 * TARGET_SAMPLE_RATE)
+            s0 = max(0, int(speech_idx[0]) * frame - margin)
+            s1 = min(len(normalized), int(speech_idx[-1] + 1) * frame + margin)
+            if s1 - s0 >= int(0.35 * TARGET_SAMPLE_RATE):
+                normalized = normalized[s0:s1]
+
+    # Ensure 250ms silence border only if leading/trailing samples aren't already quiet padded.
     pad = np.zeros(EDGE_PAD_SAMPLES, dtype=np.float32)
-    padded = np.ascontiguousarray(np.concatenate([pad, normalized, pad]), dtype=np.float32)
+    head_already_quiet = len(normalized) > int(0.15 * TARGET_SAMPLE_RATE) and float(np.max(np.abs(normalized[: int(0.15 * TARGET_SAMPLE_RATE)]))) < 1e-3
+    tail_already_quiet = len(normalized) > int(0.15 * TARGET_SAMPLE_RATE) and float(np.max(np.abs(normalized[-int(0.15 * TARGET_SAMPLE_RATE) :]))) < 1e-3
+    head_pad = pad[:0] if head_already_quiet else pad
+    tail_pad = pad[:0] if tail_already_quiet else pad
+    padded = np.ascontiguousarray(np.concatenate([head_pad, normalized, tail_pad]), dtype=np.float32)
 
     stats = {
         "durationSec": duration_sec,
         "peak": round(raw_peak, 4),
         "rms": round(rms, 4),
+        "snrRatio": round(snr_ratio, 2),
         "clipped": clipped,
         "tooQuiet": too_quiet,
+        "hasSpeech": has_speech,
     }
     return padded, stats
 
@@ -379,15 +450,49 @@ def _extract_nemo_mel_features(
     return feat, sig_len
 
 
-def _transcribe_with_multilingual_indic(audio: np.ndarray, lang_code: str) -> str | None:
-    bundle = _get_multilingual_indic()
-    if bundle is None:
-        return None
-    meta = bundle["langs_meta"].get(lang_code)
-    if not meta:
-        return None
+def _split_audio_for_indic(audio: np.ndarray) -> list[np.ndarray]:
+    """Split long utterances at quiet energy frames so Conformer CMVN and RAM stay bounded."""
+    max_samples = int(INDIC_MAX_CHUNK_SECONDS * TARGET_SAMPLE_RATE)
+    if len(audio) <= max_samples:
+        return [audio]
 
-    feat, sig_len = _extract_nemo_mel_features(audio, bundle["fb_257_80"], bundle["win_512"])
+    min_samples = int(INDIC_MIN_CHUNK_SECONDS * TARGET_SAMPLE_RATE)
+    hop = int(0.02 * TARGET_SAMPLE_RATE)
+    win = int(0.08 * TARGET_SAMPLE_RATE)
+    pad = np.zeros(int(0.12 * TARGET_SAMPLE_RATE), dtype=np.float32)
+
+    chunks: list[np.ndarray] = []
+    start = 0
+    total = len(audio)
+    while start < total:
+        if total - start <= max_samples:
+            tail = audio[start:]
+            chunks.append(np.concatenate([pad, tail]) if start > 0 else tail)
+            break
+
+        search_lo = start + min_samples
+        search_hi = min(total, start + max_samples)
+        best_split = search_hi
+        best_energy = float("inf")
+        pos = search_lo
+        while pos + win <= search_hi:
+            energy = float(np.mean(np.square(audio[pos : pos + win])))
+            if energy < best_energy:
+                best_energy = energy
+                best_split = pos + win // 2
+            pos += hop
+
+        seg = audio[start:best_split]
+        if start > 0:
+            chunks.append(np.concatenate([pad, seg, pad]))
+        else:
+            chunks.append(np.concatenate([seg, pad]))
+        start = best_split
+    return chunks
+
+
+def _decode_indic_chunk(bundle: dict[str, Any], meta: dict[str, Any], chunk: np.ndarray) -> str:
+    feat, sig_len = _extract_nemo_mel_features(chunk, bundle["fb_257_80"], bundle["win_512"])
     if feat.shape[2] < 1:
         return ""
     enc_out = bundle["enc_sess"].run(
@@ -413,6 +518,19 @@ def _transcribe_with_multilingual_indic(audio: np.ndarray, lang_code: str) -> st
                 pieces.append(tok)
         prev = idx
     return "".join(pieces).replace("\u2581", " ").strip()
+
+
+def _transcribe_with_multilingual_indic(audio: np.ndarray, lang_code: str) -> str | None:
+    bundle = _get_multilingual_indic()
+    if bundle is None:
+        return None
+    meta = bundle["langs_meta"].get(lang_code)
+    if not meta:
+        return None
+
+    chunks = _split_audio_for_indic(audio)
+    parts = [text for text in (_decode_indic_chunk(bundle, meta, chunk) for chunk in chunks) if text]
+    return " ".join(parts).strip()
 
 
 def _transcribe_with_indicconformer(audio: np.ndarray, lang_code: str) -> str | None:
@@ -494,7 +612,8 @@ def _find_tts_voice_for_language(voices: list[dict[str, Any]], language: str) ->
 
 @router.get("/api/speech/capabilities")
 async def speech_capabilities():
-    whisper_ready = (STT_MODEL_DIR / "model.bin").is_file()
+    whisper_dir, whisper_label = _resolve_whisper_model_dir()
+    whisper_ready = whisper_dir is not None
     multilingual_ready = _is_multilingual_indic_ready()
     indic_codes = _installed_indic_codes()
     stt_ready = whisper_ready or len(indic_codes) > 0
@@ -509,9 +628,9 @@ async def speech_capabilities():
             note = "Using local AI4Bharat IndicConformer Multilingual (ONNX int8); mixed English words appear in Devanagari, so review or edit before sending."
         elif has_indic and lang in {"Kannada", "Tamil", "Telugu", "Malayalam"}:
             note = (
-                "Using local AI4Bharat IndicConformer Multilingual (ONNX int8); review the transcribed text before sending."
+                "Offline voice input ready via local AI4Bharat IndicConformer Multilingual (ONNX int8)."
                 if multilingual_ready
-                else "Using local AI4Bharat IndicConformer (ONNX int8); review the transcribed text before sending."
+                else "Using local AI4Bharat IndicConformer (ONNX int8)."
             )
         languages_payload[lang] = {
             "code": info["code"],
@@ -540,20 +659,20 @@ async def speech_capabilities():
         tts_engines.append("Windows SAPI5 (pyttsx3)")
 
     if multilingual_ready and whisper_ready:
-        primary_engine = "AI4Bharat IndicConformer 600M Multilingual (ONNX int8) + faster-whisper-base (int8)"
+        primary_engine = f"AI4Bharat IndicConformer 600M Multilingual (ONNX int8) + {whisper_label}"
     elif multilingual_ready:
         primary_engine = "AI4Bharat IndicConformer 600M Multilingual (ONNX int8)"
     elif indic_codes and whisper_ready:
-        primary_engine = "AI4Bharat IndicConformer (sherpa-onnx int8) + faster-whisper-base (int8)"
+        primary_engine = f"AI4Bharat IndicConformer (sherpa-onnx int8) + {whisper_label}"
     elif indic_codes:
         primary_engine = "AI4Bharat IndicConformer (sherpa-onnx int8)"
     else:
-        primary_engine = "faster-whisper-base (offline CPU int8)"
+        primary_engine = whisper_label
 
     return {
         "sttAvailable": stt_ready,
         "sttEngine": primary_engine,
-        "sttFallback": "faster-whisper-base (int8)" if whisper_ready else None,
+        "sttFallback": whisper_label if whisper_ready else None,
         "indicLanguages": indic_codes,
         "languages": languages_payload,
         "ttsAvailable": len(tts_languages) > 0,
@@ -585,7 +704,7 @@ async def transcribe_speech(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     audio, audio_stats = _preprocess_audio_for_stt(decoded_audio)
-    if len(decoded_audio) < 1600 or audio_stats["peak"] < 1e-4:
+    if len(decoded_audio) < 1600 or not audio_stats.get("hasSpeech", True):
         return {
             "text": "",
             "language": language,
@@ -593,14 +712,15 @@ async def transcribe_speech(
             "engine": None,
             "usedFallback": False,
             "supportLevel": lang_info["stt"],
-            "warning": "No speech was detected in the recording. Check your microphone and try again.",
+            "warning": "No clear speech was detected in the recording. Check your microphone and try again.",
             "audioStats": audio_stats,
         }
 
     lang_code = lang_info["code"]
     indic_code = lang_info.get("indic")
+    _, whisper_label = _resolve_whisper_model_dir()
     transcript = ""
-    engine_used = "faster-whisper-base (int8)"
+    engine_used = whisper_label
     used_fallback = False
     indic_error: str | None = None
 
@@ -626,13 +746,13 @@ async def transcribe_speech(
             except Exception as exc:
                 indic_error = str(exc)
 
-        # Fall back to tuned faster-whisper-base if IndicConformer isn't installed, errored, or returned empty.
+        # Fall back to local Whisper if IndicConformer isn't installed, errored, or returned empty.
         if not transcript:
             try:
                 if has_multi or has_legacy:
                     used_fallback = True
                 transcript = _transcribe_with_whisper(audio, lang_code, audio_stats["peak"])
-                engine_used = "faster-whisper-base (int8)"
+                engine_used = _whisper_model_label
             except RuntimeError as exc:
                 if indic_error:
                     raise HTTPException(status_code=503, detail=f"Speech recognition failed ({indic_error}); fallback unavailable: {exc}") from exc
@@ -650,11 +770,10 @@ async def transcribe_speech(
 
     if not transcript:
         warnings.append("Could not recognize clear speech. Please try again.")
-    elif lang_info["note"]:
-        if not ((has_multi or has_legacy) and lang_info["stt"] == "limited"):
-            warnings.append(lang_info["note"])
-        else:
-            warnings.append("Transcribed with local AI4Bharat IndicConformer Multilingual (ONNX int8); review before sending.")
+    elif lang_info["note"] and (lang_info["stt"] != "limited" or not (has_multi or has_legacy)):
+        warnings.append(lang_info["note"])
+    elif used_fallback and lang_info["stt"] == "limited":
+        warnings.append(lang_info["note"])
 
     support_level = (
         "supported"

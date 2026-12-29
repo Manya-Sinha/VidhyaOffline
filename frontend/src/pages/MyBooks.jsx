@@ -104,7 +104,7 @@ function MyBooks() {
       <header className="page-header">
         <p className="eyebrow">Your library</p>
         <h1>My Books</h1>
-        <p>Keep your PDF textbooks here. Both selectable-text PDFs and scanned Hindi/English PDFs are indexed offline.</p>
+        <p>Keep your PDF textbooks here. Both selectable-text PDFs and scanned English, Hindi, and Kannada PDFs are indexed offline.</p>
       </header>
 
       <div className="tool-layout">
