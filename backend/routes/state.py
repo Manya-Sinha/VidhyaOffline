@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 from sqlmodel import delete, select
 
-from ..db import PersistedState, QuizAttempt, RecentQuizQuestion, get_session, utc_now_iso
+from ..db import FlashcardReview, PersistedState, QuizAttempt, RecentQuizQuestion, get_session, utc_now_iso
 
 router = APIRouter()
 
@@ -136,11 +136,14 @@ async def delete_state(key: str | None = Query(default=None)):
             if key == "quiz":
                 session.exec(delete(QuizAttempt))
                 session.exec(delete(RecentQuizQuestion))
+            elif key == "flashcards":
+                session.exec(delete(FlashcardReview))
             session.commit()
             return {"ok": True, "cleared": key}
 
         session.exec(delete(PersistedState))
         session.exec(delete(QuizAttempt))
         session.exec(delete(RecentQuizQuestion))
+        session.exec(delete(FlashcardReview))
         session.commit()
     return {"ok": True, "cleared": "all"}

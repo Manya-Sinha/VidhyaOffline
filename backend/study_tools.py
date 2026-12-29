@@ -9,6 +9,7 @@ from sqlmodel import delete, select
 
 from .db import RecentQuizQuestion, get_session, utc_now_iso
 from .ollama_client import call_ollama_chat
+from .srs import enroll_flashcards, make_card_key
 from .rag import (
     _tokenize_keywords,
     get_book_chunks,
@@ -376,10 +377,12 @@ async def generate_flashcards(req: StudyGenerateRequest):
             page_num = _match_best_page(f"{front} {back}", chunks, item.get("page_number"))
             cards.append(
                 {
+                    "cardKey": make_card_key(req.filename, front, back),
                     "front": front,
                     "back": back,
                     "card_type": card_type,
                     "page": page_num,
+                    "sourceBook": req.filename,
                     "source_reference": f"{req.filename}, Page {page_num}",
                 }
             )
@@ -392,6 +395,7 @@ async def generate_flashcards(req: StudyGenerateRequest):
             detail="Could not generate valid flashcards from this section. Try specifying a topic or generating again.",
         )
 
+    enroll_flashcards(cards, source_book=req.filename)
     pages_used = sorted({c["page"] for c in cards})
     return {
         "cards": cards,

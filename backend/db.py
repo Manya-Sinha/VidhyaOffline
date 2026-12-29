@@ -78,6 +78,23 @@ class RecentQuizQuestion(SQLModel, table=True):
     created_at: str = Field(default_factory=utc_now_iso)
 
 
+class FlashcardReview(SQLModel, table=True):
+    card_key: str = Field(primary_key=True)
+    front: str
+    back: str
+    card_type: str = ""
+    source_book: str = Field(default="", index=True)
+    source_reference: str = ""
+    page: int = 0
+    repetitions: int = 0
+    interval_days: float = 0.0
+    ease_factor: float = 2.5
+    lapses: int = 0
+    due_at: str = Field(default_factory=utc_now_iso, index=True)
+    last_reviewed_at: str = ""
+    last_rating: str = ""
+
+
 def init_db() -> None:
     SQLModel.metadata.create_all(engine)
     with engine.begin() as conn:

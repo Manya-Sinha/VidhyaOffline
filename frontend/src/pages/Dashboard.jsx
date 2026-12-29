@@ -13,7 +13,7 @@ const studyTools = [
 ];
 
 function Dashboard() {
-  const { documents, isLoadingBooks, booksError: error, profile } = useStudy();
+  const { documents, isLoadingBooks, booksError: error, profile, srsStats } = useStudy();
   const bookCount = isLoadingBooks ? null : documents.length;
   const activity = getActivity();
   const questionCount = activity.filter((item) => item.kind === 'question').length;
@@ -50,6 +50,14 @@ function Dashboard() {
           <div className="stat-card">
             <span className="stat-label">Quizzes generated</span>
             <strong>{quizCount}</strong>
+          </div>
+          <div className="stat-card">
+            <span className="stat-label">Cards due for review</span>
+            <strong>
+              {srsStats?.totalCards > 0 ? (
+                <Link className="stat-link" to="/flashcards?mode=review">{srsStats.dueCount}</Link>
+              ) : 0}
+            </strong>
           </div>
           <div className="stat-card">
             <span className="stat-label">Recent study actions</span>

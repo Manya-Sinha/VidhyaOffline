@@ -16,6 +16,7 @@ import {
   saveMaterialItem,
 } from '../api/materials';
 import { getLanguagePreference, setLanguagePreference } from '../api/preferences';
+import { getSrsDecks } from '../api/srs';
 import {
   clearLocalStudyState,
   clearPersistedState,
@@ -157,6 +158,14 @@ export function StudyProvider({ children }) {
   const [tutorError, setTutorError] = useState('');
   const [savedMaterials, setSavedMaterials] = useState([]);
   const [isLoadingMaterials, setIsLoadingMaterials] = useState(true);
+  const [srsStats, setSrsStats] = useState({
+    totalCards: 0,
+    dueCount: 0,
+    newCount: 0,
+    learningCount: 0,
+    masteredCount: 0,
+    reviewedToday: 0,
+  });
 
   const tutorAbortRef = useRef(null);
   const tutorStreamedTextRef = useRef('');
@@ -253,10 +262,22 @@ export function StudyProvider({ children }) {
     }
   }, []);
 
+  const refreshSrsStats = useCallback(async () => {
+    try {
+      const data = await getSrsDecks({ dueOnly: false });
+      if (data?.stats) {
+        setSrsStats(data.stats);
+      }
+    } catch {
+      // Non-fatal if backend is temporarily unreachable.
+    }
+  }, []);
+
   // Hydrate from backend SQLite on startup and reconcile with localStorage by updatedAt.
   useEffect(() => {
     refreshBooks();
     refreshSavedMaterials();
+    refreshSrsStats();
     let active = true;
     fetchPersistedState()
       .then((remote) => {
@@ -486,6 +507,7 @@ export function StudyProvider({ children }) {
         const freshFlashUi = { index: 0, showAnswer: false };
         setFlashcardUi(freshFlashUi);
         syncKeyToBackend('flashcards', { tool: updatedTool, flashcardUi: freshFlashUi }, updatedAt);
+        refreshSrsStats();
       } else {
         syncKeyToBackend(toolKey, { tool: updatedTool }, updatedAt);
       }
@@ -500,7 +522,7 @@ export function StudyProvider({ children }) {
     } finally {
       setGeneratingTools((prev) => ({ ...prev, [toolKey]: false }));
     }
-  }, [profile, syncKeyToBackend]);
+  }, [profile, refreshSrsStats, syncKeyToBackend]);
 
   const selectQuizAnswer = useCallback((questionIndex, optionIndex) => {
     setQuizUi((prev) => {
@@ -929,6 +951,14 @@ export function StudyProvider({ children }) {
     setQuizUi({ quizId: '', answers: {}, submitted: false, score: null, error: '' });
     setQuizAttempts([]);
     setFlashcardUi({ index: 0, showAnswer: false });
+    setSrsStats({
+      totalCards: 0,
+      dueCount: 0,
+      newCount: 0,
+      learningCount: 0,
+      masteredCount: 0,
+      reviewedToday: 0,
+    });
     setTutor({ mode: 'general', selectedFilename: firstFilename, messages: [], draft: '', updatedAt: null });
     setTutorError('');
     setProfile({
@@ -975,6 +1005,9 @@ export function StudyProvider({ children }) {
     deleteSavedMaterial,
     openSavedMaterial,
     updateMindMapNodeDetail,
+    srsStats,
+    setSrsStats,
+    refreshSrsStats,
     clearAllStudyState,
   }), [
     documents,
@@ -1010,6 +1043,8 @@ export function StudyProvider({ children }) {
     deleteSavedMaterial,
     openSavedMaterial,
     updateMindMapNodeDetail,
+    srsStats,
+    refreshSrsStats,
     clearAllStudyState,
   ]);
 

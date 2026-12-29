@@ -15,6 +15,7 @@ from .routes.ai import router as ai_router
 from .routes.state import router as state_router
 from .routes.materials import router as materials_router
 from .routes.speech import router as speech_router
+from .routes.srs import router as srs_router
 from .study_tools import router as study_router
 
 init_db()
@@ -49,6 +50,7 @@ app.include_router(ai_router)
 app.include_router(state_router)
 app.include_router(materials_router)
 app.include_router(speech_router)
+app.include_router(srs_router)
 app.include_router(study_router)
 
 @app.get("/health")

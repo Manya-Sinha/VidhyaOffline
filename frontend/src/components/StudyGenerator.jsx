@@ -28,6 +28,7 @@ function StudyGenerator({
   topicLabel = 'Chapter or topic focus (optional)',
   topicPlaceholder = 'e.g., Chapter 2, Photosynthesis, Domestic animals',
   extraControls = null,
+  extraBanner = null,
 }) {
   const {
     documents,
@@ -156,6 +157,8 @@ function StudyGenerator({
           )}
         </div>
       </header>
+
+      {extraBanner}
 
       {showFullResult ? (
         <section className="panel result-panel-full" aria-live="polite">
