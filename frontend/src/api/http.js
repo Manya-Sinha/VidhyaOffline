@@ -6,12 +6,21 @@ export async function requestJson(url, options = {}) {
     throw new Error(`Could not reach the local backend: ${error.message}`);
   }
 
-  const data = await response.json();
+  const rawText = await response.text();
+  let data = null;
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      data = null;
+    }
+  }
+
   if (!response.ok) {
-    const detail = typeof data.detail === 'string'
+    const detail = data && typeof data.detail === 'string'
       ? data.detail
-      : `Request failed (${response.status})`;
+      : rawText?.trim().slice(0, 200) || `Request failed (${response.status})`;
     throw new Error(detail);
   }
-  return data;
+  return data ?? {};
 }

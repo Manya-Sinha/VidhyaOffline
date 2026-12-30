@@ -1,3 +1,4 @@
+import time
 from pathlib import Path
 
 import pymupdf as fitz
@@ -47,6 +48,8 @@ async def list_documents():
                 "indexProgress": idx_info.get("progress"),
                 "pageCount": idx_info.get("page_count", 0),
                 "chunkCount": idx_info.get("chunk_count", 0),
+                "ocrPages": idx_info.get("ocr_pages", 0),
+                "embeddingModel": idx_info.get("embedding_model", ""),
                 "indexError": idx_info.get("error", ""),
             }
         )
@@ -80,6 +83,7 @@ async def upload_document(file: UploadFile = File(...)):
             "indexStatus": "indexing",
             "pageCount": 0,
             "chunkCount": 0,
+            "ocrPages": 0,
             "indexError": "",
             "message": f"{filename} uploaded. Indexing in background…",
         }
@@ -87,15 +91,18 @@ async def upload_document(file: UploadFile = File(...)):
     indexed = False
     page_count = 0
     chunk_count = 0
+    ocr_pages = 0
     index_error = ""
     try:
         idx_result = index_book(filename, force=True)
         indexed = True
         page_count = idx_result["page_count"]
         chunk_count = idx_result["chunk_count"]
+        ocr_pages = idx_result.get("ocr_pages", 0)
     except Exception as exc:
         index_error = str(exc)
 
+    ocr_note = f" ({ocr_pages} scanned via OCR)" if ocr_pages else ""
     return {
         "filename": filename,
         "size": len(content),
@@ -103,9 +110,10 @@ async def upload_document(file: UploadFile = File(...)):
         "indexStatus": "ready" if indexed else "error",
         "pageCount": page_count,
         "chunkCount": chunk_count,
+        "ocrPages": ocr_pages,
         "indexError": index_error,
         "message": (
-            f"Upload and indexing successful ({chunk_count} chunks across {page_count} pages)."
+            f"Upload and indexing successful ({chunk_count} chunks across {page_count} pages{ocr_note})."
             if indexed
             else f"Uploaded, but indexing warning: {index_error}"
         ),
@@ -148,18 +156,33 @@ async def read_document_text(filename: str = Query(...)):
     }
 
 
+def _safe_unlink_pdf(path: Path) -> None:
+    """Retry brief Windows file locks caused by in-progress background indexing before returning 409."""
+    for attempt in range(8):
+        try:
+            path.unlink()
+            return
+        except PermissionError as exc:
+            if attempt == 7:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"{path.name} is currently being indexed. Please wait a moment and try again.",
+                ) from exc
+            time.sleep(0.15)
+
+
 @router.delete("/api/documents")
 async def delete_documents(filename: str | None = Query(default=None)):
     if filename is not None:
         file_path = _document_path(filename)
         if not file_path.is_file():
             raise HTTPException(status_code=404, detail="Book not found")
-        file_path.unlink()
+        _safe_unlink_pdf(file_path)
         remove_book_index(filename)
         return {"deleted": 1, "filename": filename}
 
     files = [path for path in UPLOAD_DIR.glob("*.pdf") if path.is_file()]
     for path in files:
-        path.unlink()
+        _safe_unlink_pdf(path)
     clear_all_indexes()
     return {"deleted": len(files)}
