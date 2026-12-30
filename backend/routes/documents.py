@@ -1,3 +1,4 @@
+import time
 from pathlib import Path
 
 import pymupdf as fitz
@@ -82,6 +83,7 @@ async def upload_document(file: UploadFile = File(...)):
             "indexStatus": "indexing",
             "pageCount": 0,
             "chunkCount": 0,
+            "ocrPages": 0,
             "indexError": "",
             "message": f"{filename} uploaded. Indexing in background…",
         }
@@ -154,18 +156,33 @@ async def read_document_text(filename: str = Query(...)):
     }
 
 
+def _safe_unlink_pdf(path: Path) -> None:
+    """Retry brief Windows file locks caused by in-progress background indexing before returning 409."""
+    for attempt in range(8):
+        try:
+            path.unlink()
+            return
+        except PermissionError as exc:
+            if attempt == 7:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"{path.name} is currently being indexed. Please wait a moment and try again.",
+                ) from exc
+            time.sleep(0.15)
+
+
 @router.delete("/api/documents")
 async def delete_documents(filename: str | None = Query(default=None)):
     if filename is not None:
         file_path = _document_path(filename)
         if not file_path.is_file():
             raise HTTPException(status_code=404, detail="Book not found")
-        file_path.unlink()
+        _safe_unlink_pdf(file_path)
         remove_book_index(filename)
         return {"deleted": 1, "filename": filename}
 
     files = [path for path in UPLOAD_DIR.glob("*.pdf") if path.is_file()]
     for path in files:
-        path.unlink()
+        _safe_unlink_pdf(path)
     clear_all_indexes()
     return {"deleted": len(files)}

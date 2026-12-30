@@ -17,6 +17,8 @@ import LanguageSettings from './pages/LanguageSettings';
 import Settings from './pages/Settings';
 import './App.css';
 
+const TEXT_SIZES = ['small', 'medium', 'large', 'xlarge'];
+
 const pageTitles = {
   '/dashboard': 'Dashboard',
   '/ai-tutor': 'AI Tutor',
@@ -39,6 +41,10 @@ function AppShell() {
   const [theme, setTheme] = useState(
     () => localStorage.getItem('vidhya-theme') || 'light'
   );
+  const [textSize, setTextSize] = useState(() => {
+    const saved = localStorage.getItem('vidhya-text-size');
+    return TEXT_SIZES.includes(saved) ? saved : 'medium';
+  });
   const pageTitle = pageTitles[location.pathname] || 'VIDHYA OFFLINE';
 
   useEffect(() => {
@@ -47,15 +53,44 @@ function AppShell() {
   }, [theme]);
 
   useEffect(() => {
+    document.documentElement.dataset.textSize = textSize;
+    localStorage.setItem('vidhya-text-size', textSize);
+  }, [textSize]);
+
+  useEffect(() => {
+    document.title = `${pageTitle} · VIDHYA OFFLINE`;
+  }, [pageTitle]);
+
+  useEffect(() => {
     setMenuOpen(false);
   }, [location.pathname]);
 
+  useEffect(() => {
+    if (!menuOpen) return undefined;
+    function onKeyDown(e) {
+      if (e.key === 'Escape') setMenuOpen(false);
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [menuOpen]);
+
   function updateTheme(nextTheme) {
+    document.documentElement.dataset.theme = nextTheme;
     setTheme(nextTheme);
   }
 
+  function updateTextSize(nextSize) {
+    if (TEXT_SIZES.includes(nextSize)) {
+      document.documentElement.dataset.textSize = nextSize;
+      setTextSize(nextSize);
+    }
+  }
+
+  const sizeIdx = TEXT_SIZES.indexOf(textSize);
+
   return (
     <div className="app-container">
+      <a className="skip-link" href="#main-content">Skip to main content</a>
       <button
         className={`backdrop ${menuOpen ? 'is-visible' : ''}`}
         type="button"
@@ -63,7 +98,7 @@ function AppShell() {
         onClick={() => setMenuOpen(false)}
       />
       <Sidebar isOpen={menuOpen} onNavigate={() => setMenuOpen(false)} />
-      <main className="main-content">
+      <main id="main-content" tabIndex={-1} className="main-content">
         <header className="topbar">
           <button
             className="menu-toggle"
@@ -79,7 +114,31 @@ function AppShell() {
             <h1 className="topbar-title">{pageTitle}</h1>
           </div>
           <span className="topbar-spacer" />
-          <span className="local-badge"><span className="online-dot" /> Works offline</span>
+          <div className="topbar-tools">
+            <div className="text-size-topbar" role="group" aria-label="Text size">
+              <button
+                type="button"
+                className="topbar-text-btn"
+                aria-label="Decrease text size"
+                title="Smaller text"
+                disabled={sizeIdx <= 0}
+                onClick={() => updateTextSize(TEXT_SIZES[Math.max(0, sizeIdx - 1)])}
+              >
+                A-
+              </button>
+              <button
+                type="button"
+                className="topbar-text-btn"
+                aria-label="Increase text size"
+                title="Larger text"
+                disabled={sizeIdx >= TEXT_SIZES.length - 1}
+                onClick={() => updateTextSize(TEXT_SIZES[Math.min(TEXT_SIZES.length - 1, sizeIdx + 1)])}
+              >
+                A+
+              </button>
+            </div>
+            <span className="local-badge"><span className="online-dot" /> Works offline</span>
+          </div>
         </header>
         <div className="page-content">
           <Routes>
@@ -98,7 +157,14 @@ function AppShell() {
             <Route path="/language-settings" element={<LanguageSettings />} />
             <Route
               path="/settings"
-              element={<Settings theme={theme} onThemeChange={updateTheme} />}
+              element={
+                <Settings
+                  theme={theme}
+                  onThemeChange={updateTheme}
+                  textSize={textSize}
+                  onTextSizeChange={updateTextSize}
+                />
+              }
             />
           </Routes>
         </div>

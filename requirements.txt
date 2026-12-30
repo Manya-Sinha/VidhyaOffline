@@ -8,8 +8,10 @@ pydantic
 aiofiles
 pymupdf
 pillow
+opencv-python-headless
 pytesseract
 rapidocr-onnxruntime
+huggingface-hub
 sentence-transformers
 lancedb
 pyarrow

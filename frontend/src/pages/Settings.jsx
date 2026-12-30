@@ -3,7 +3,14 @@ import { deleteAllDocuments } from '../api/documents';
 import { clearActivity, clearPreferences } from '../api/preferences';
 import { useStudy } from '../context/StudyContext';
 
-function Settings({ theme, onThemeChange }) {
+const TEXT_SIZE_OPTIONS = [
+  { key: 'small', label: 'Small' },
+  { key: 'medium', label: 'Medium (Default)' },
+  { key: 'large', label: 'Large' },
+  { key: 'xlarge', label: 'Extra Large' },
+];
+
+function Settings({ theme, onThemeChange, textSize = 'medium', onTextSizeChange }) {
   const { clearAllStudyState, refreshBooks } = useStudy();
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [confirmingClearActivity, setConfirmingClearActivity] = useState(false);
@@ -21,7 +28,9 @@ function Settings({ theme, onThemeChange }) {
       await clearAllStudyState();
       await refreshBooks();
       localStorage.removeItem('vidhya-theme');
+      localStorage.removeItem('vidhya-text-size');
       onThemeChange('light');
+      onTextSizeChange?.('medium');
       setConfirmingDelete(false);
       setMessage(`Deleted ${result.deleted} ${result.deleted === 1 ? 'book' : 'books'} and cleared local study history, generated items, and preferences.`);
     } catch (requestError) {
@@ -61,6 +70,26 @@ function Settings({ theme, onThemeChange }) {
             checked={theme === 'dark'}
             onChange={(event) => onThemeChange(event.target.checked ? 'dark' : 'light')}
           />
+        </div>
+        <div className="settings-row">
+          <div>
+            <strong>Text size</strong>
+            <p>Adjust reading size across lessons, flashcards, quizzes, and chat.</p>
+          </div>
+          <div className="text-size-options" role="radiogroup" aria-label="Text size">
+            {TEXT_SIZE_OPTIONS.map((opt) => (
+              <button
+                key={opt.key}
+                type="button"
+                role="radio"
+                aria-checked={textSize === opt.key}
+                className={`text-size-pill ${textSize === opt.key ? 'is-selected' : ''}`}
+                onClick={() => onTextSizeChange?.(opt.key)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
         </div>
       </section>
 

@@ -1,91 +1,109 @@
 # VIDHYA OFFLINE
 
-Offline-first AI learning platform for school students (Classes 1–12), featuring textbook-grounded RAG tutoring, chapter/key-point summaries, MCQ quizzes with attempt review, flashcards, Saved Materials with PDF export, and local offline voice input/output.
+Offline-first AI learning platform for school students (**Classes 1–12**), built to run locally on **4–8 GB RAM Windows laptops (CPU-only)** with **zero internet connection, cloud APIs, or online fonts at runtime**.
 
-- **Frontend** – React 18 + Vite 5
-- **Backend** – FastAPI + SQLModel (SQLite)
-- **Local LLM** – Ollama (`llama3.2:latest`)
-- **Vector Store & Embeddings** – LanceDB + `all-MiniLM-L6-v2`
-- **Offline Speech** – `faster-whisper-base` (STT) + OS TTS (`pyttsx3`)
-- **PDF Processing & Export** – PyMuPDF (`pymupdf`)
+## Features
+
+- **My Books (Offline Textbook Indexing & OCR)**
+  - Upload digital or image-scanned PDF textbooks (`PyMuPDF`).
+  - Automatic offline OCR for **English** (`PP-OCRv5`), **Hindi** (`devanagari_PP-OCRv5_mobile_rec_onnx`), and **Kannada** (`EasyOCR kannada_g2` exported to ONNX) with automatic skew correction and superscript/subscript box merging.
+  - Multilingual vector indexing in **LanceDB** using `paraphrase-multilingual-MiniLM-L12-v2` so Hindi or mixed-language questions retrieve relevant pages across English and Indian-language textbooks.
+- **AI Tutor (Streaming RAG + Grade & Language Adaptation)**
+  - Switch between **General Tutor** and **Textbook Mode** with live token streaming, **Stop** button, and clickable **book + page citations** with excerpt popovers.
+  - One-click **Explain simpler** and **Give an example** follow-up buttons on Tutor replies, Summary sections, Quiz explanations, and Exam Revision cards.
+  - Adapts depth and vocabulary for Classes 1–12 across supported languages (`English`, `Hindi`, `Hinglish`, `Kannada`, `Tamil`, `Telugu`, `Malayalam` — quality depends on the selected local Ollama model).
+- **Offline Voice Input (STT) & Optional Text-to-Speech (TTS)**
+  - **English STT:** `Systran/faster-whisper-small` (`int8`, `faster-whisper-base` fallback) with VAD, domain prompt, DC removal, and edge silence padding (`7.01%` benchmark WER).
+  - **Hindi & Kannada STT:** Single multilingual `AI4Bharat IndicConformer 600M (ONNX int8)` model with silence-floor rejection and chunking for long recordings (`10.32%` Hindi WER, `9.22%` Kannada normalized WER). Only one STT model family is kept in RAM at a time alongside Ollama.
+  - **Transcript Review:** Edit recognized voice queries before sending.
+  - **Optional TTS:** Local neural Hindi voice (`Piper hi_IN-rohan-medium`) and host OS Windows SAPI5 (`pyttsx3`); languages without a voice pack stay cleanly in text-only mode.
+- **Interactive Mind Maps**
+  - Expand/collapse concept hierarchy, click any node for a textbook-grounded explanation + example, export to **PNG** or **PDF**, and save to Saved Materials.
+- **Spaced-Repetition Flashcards (SM-2)**
+  - Auto-enrolls flashcards into SQLite with `Again` / `Hard` / `Good` / `Easy` scheduling, keyboard shortcuts (`Space`, `1`–`4`, arrow keys), due-card queue, per-book filtering, and Dashboard due counter.
+- **Quiz Generator, Exam Revision Mode & Progress Dashboard**
+  - Schema-validated MCQ quizzes with retry logic, anti-repeat history, saved quiz attempt review, and PDF export (questions-only or with answers).
+  - **Exam Revision Mode:** Generates high-yield key points, likely short/long exam questions with marks & model answers, and a live countdown **Timed Test** that auto-submits at `00:00`.
+  - **Progress & Weak Topics Dashboard:** Aggregates quiz & exam attempts by topic/book, plots accuracy trends, surfaces weak topics (`<80%`), and links directly to targeted quiz or Tutor practice.
+- **Accessibility & Student Comfort**
+  - Light / Dark themes, **4-step adjustable text size** (`Small`, `Medium`, `Large`, `Extra Large`) via Topbar `A-`/`A+` or Settings, `Skip to main content` link, `Escape`-dismissible navigation drawer, `prefers-reduced-motion` support, and full keyboard/screen-reader labels.
+
+---
 
 ## System Requirements
 
 - **OS:** Windows 10/11 (or Linux/macOS with Python & Node.js)
-- **RAM:** 4–8 GB minimum (8 GB recommended when running Ollama + embeddings + Whisper)
+- **RAM:** 8 GB recommended when running Ollama (`gemma2:2b` or `llama3.2`) + embeddings + speech/OCR models (~4 GB works with lightweight quantization and single-model eviction)
 - **Prerequisites:** Python 3.11–3.13, Node.js 18+, and [Ollama](https://ollama.com/)
 
-## Setup After Cloning
+---
 
-### 1. Configure Environment
+## Quick Setup (Windows)
 
-From the project root, copy `.env.example` to `.env`:
-
-```powershell
-Copy-Item .env.example .env
-```
-
-Default values in `.env.example` connect to SQLite (`sqlite:///./vidhya.db`) and local Ollama (`http://localhost:11434/api/chat`, `LLM_MODEL=llama3.2:latest`).
-
-### 2. Install Python Dependencies
+Run the one-command setup script from PowerShell in the project root:
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\setup.ps1
 ```
 
-### 3. Install Frontend Dependencies & Build UI
+This creates `.venv`, installs `requirements.txt`, builds `frontend/` into `./static`, creates `.env` if absent, pulls/checks the local Ollama model, and downloads offline models (skipping anything already present). Use `.\setup.ps1 -SkipDownloads` to skip Hugging Face model downloads.
 
-*(On Windows PowerShell, use `npm.cmd` if `npm.ps1` execution is restricted.)*
+Launch the app offline anytime with:
 
 ```powershell
-Set-Location frontend
-npm.cmd install
-npm.cmd run build
-Set-Location ..
+.\start.ps1
 ```
 
-`npm.cmd run build` generates the production frontend into the root `static/` folder so the FastAPI backend can serve the entire app on port `8000`.
+Then open **`http://127.0.0.1:8000`**.
 
-### 4. Pull / Download Required Local AI Models (One-Time Setup)
+### Manual Setup
 
-1. **Ollama LLM:**
+1. **Environment:** `Copy-Item .env.example .env`
+2. **Backend:**
    ```powershell
-   ollama pull llama3.2:latest
+   python -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
    ```
-2. **Offline Embedding Model (`all-MiniLM-L6-v2`, ~87 MB, required for Textbook RAG):**
+3. **Frontend Build (into `./static`):**
    ```powershell
-   .\.venv\Scripts\python.exe -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2').save('backend/models/all-MiniLM-L6-v2')"
+   Set-Location frontend
+   npm.cmd install
+   npm.cmd run build
+   Set-Location ..
    ```
-3. **Offline Speech-to-Text Model (`faster-whisper-base`, ~141 MB, required for AI Tutor microphone input):**
+4. **Local Ollama LLM:** `ollama pull llama3.2:latest` (or `gemma2:2b` selectable in **Student Profile**).
+5. **Run Backend Route Tests (isolated temp DB & uploads):**
    ```powershell
-   .\.venv\Scripts\python.exe -c "from huggingface_hub import snapshot_download; snapshot_download('Systran/faster-whisper-base', local_dir='backend/models/faster-whisper-base')"
+   .\.venv\Scripts\python.exe -m unittest discover -s tests -v
    ```
 
-Once these models are downloaded, the application runs completely offline with no internet connection or cloud APIs.
+---
 
-## Running the Application
+## Local Models & Licences
 
-Ensure Ollama is running locally, then start the backend from the project root:
+| Component | Model / Package | Licence | Purpose |
+|---|---|---|---|
+| Embeddings | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` | Apache-2.0 | Multilingual RAG search |
+| English / Indic STT | `manasdutta04/indic-conformer-600m-multilingual-onnx` (AI4Bharat IndicConformer 600M) | MIT | Hindi, Hinglish, Kannada, Tamil, Telugu, Malayalam STT |
+| English Fallback STT | `Systran/faster-whisper-small` / `faster-whisper-base` (`int8`) | MIT | English offline STT & fallback |
+| Hindi Neural TTS (optional) | `rhasspy/piper` (`hi_IN-rohan-medium`) + `pyttsx3` | MIT / MPL-2.0 | Offline read-aloud when voice pack installed |
+| Offline OCR | `rapidocr-onnxruntime`, `monkt/paddleocr-onnx` (`PP-OCRv5` det/en), `PaddlePaddle/devanagari_PP-OCRv5_mobile_rec_onnx`, `JaidedAI/EasyOCR` (`kannada_g2` v1.2 ONNX export) | Apache-2.0 | English, Hindi & Kannada scanned PDF OCR |
+| PDF Engine | `PyMuPDF` (`pymupdf`) | AGPL-3.0 | PDF parsing, rendering & HTML-to-PDF export |
 
-```powershell
-.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
-```
+### Open-Source Inspirations & Credits
 
-Open **`http://127.0.0.1:8000`** in your browser.
+Design and architectural ideas studied from permissive open-source offline AI projects (no source code copied verbatim unless permissive licence noted; runtime code is original):
 
-### Optional: Frontend Development Server (Hot Reload)
+- **[Kotaemon](https://github.com/Cinnamon/kotaemon)** (Apache-2.0) — RAG citation-first presentation with expandable source snippet previews.
+- **[Open Notebook](https://github.com/lfnovo/open-notebook)** (MIT) — SQLite-backed study artifact persistence and clean multi-view study workspace patterns.
+- **[AnythingLLM](https://github.com/Mintplex-Labs/anything-llm)** (MIT) — Document-scoped workspace UX and per-collection retrieval controls.
+- **[PrivateGPT](https://github.com/zylon-ai/private-gpt)** (Apache-2.0) — Fully local decoupled embedding + LLM pipeline design.
 
-If developing frontend changes, run Vite in a second terminal alongside the backend:
-
-```powershell
-Set-Location frontend
-npm.cmd run dev -- --host 127.0.0.1
-```
-
-Then open **`http://127.0.0.1:5173`** (Vite proxies `/api` requests to `http://127.0.0.1:8000`).
+---
 
 ## Known Limitations
 
-- **Scanned PDFs:** Textbook extraction uses PyMuPDF selectable text. Image-only scanned PDFs return a clear warning until OCR is wired into the workflow.
-- **Offline Speech Accuracy & TTS Voices:** `faster-whisper-base` supports English and Hindi well, while Kannada, Tamil, Telugu, and Malayalam have limited accuracy on the lightweight `base` model. Local text-to-speech (`pyttsx3`) uses voices installed on the host OS (Windows SAPI5 ships with English voices by default).
+- **Kannada OCR Model Note:** `setup.ps1` downloads `det.onnx` + `english` + `hindi` PP-OCRv5 automatically; `backend/models/ocr/kannada/rec.onnx` is exported from Apache-2.0 `JaidedAI/EasyOCR` v1.2 (`kannada.pth`) via PyTorch/ONNX if not already present.
+- **Voice Input Script Behavior:** Hinglish voice input transcribes via Hindi/Devanagari acoustic modeling, and `Kannada`/`Tamil`/`Telugu`/`Malayalam` output native script via IndicConformer; students can review and edit the transcript box before sending.
+- **Optional TTS Voices:** Only English (`SAPI5`) and Hindi (`Piper hi_IN-rohan-medium`) voices are installed by default; other languages display a clear text-only indicator until compatible offline voice packs are added.
+- **Small Local LLMs on 4–8 GB RAM:** Accuracy and non-English fluency vary by Ollama model (`gemma2:2b` vs `llama3.2`); Textbook Mode is recommended for curriculum fidelity.

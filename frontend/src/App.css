@@ -1,4 +1,5 @@
 :root {
+  font-size: 16px;
   font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   color: #18342a;
   background: #f3f7f4;
@@ -33,8 +34,44 @@
   --shadow: 0 16px 38px rgba(0, 0, 0, 0.18);
 }
 
+:root[data-text-size="small"] {
+  font-size: 14px;
+}
+
+:root[data-text-size="medium"] {
+  font-size: 16px;
+}
+
+:root[data-text-size="large"] {
+  font-size: 18px;
+}
+
+:root[data-text-size="xlarge"] {
+  font-size: 20px;
+}
+
 * {
   box-sizing: border-box;
+}
+
+.skip-link {
+  position: fixed;
+  top: -100px;
+  left: 16px;
+  z-index: 100;
+  padding: 10px 16px;
+  border-radius: 10px;
+  background: var(--brand);
+  color: #ffffff;
+  font-weight: 700;
+  font-size: 0.875rem;
+  text-decoration: none;
+  box-shadow: var(--shadow);
+  transition: top 140ms ease;
+}
+
+.skip-link:focus {
+  top: 14px;
 }
 
 body {
@@ -104,14 +141,14 @@ textarea:focus-visible {
   border-radius: 14px;
   color: #123b2c;
   background: #a8dfbf;
-  font-size: 19px;
+  font-size: 1.1875rem;
   font-weight: 800;
 }
 
 .brand-name {
   margin: 0;
   color: #fff;
-  font-size: 15px;
+  font-size: 0.9375rem;
   font-weight: 750;
   letter-spacing: 0.075em;
 }
@@ -119,13 +156,13 @@ textarea:focus-visible {
 .brand-caption {
   margin: 4px 0 0;
   color: #a8c4b5;
-  font-size: 12px;
+  font-size: 0.75rem;
 }
 
 .nav-label {
   margin: 0 10px 10px;
   color: #8eae9c;
-  font-size: 10px;
+  font-size: 0.625rem;
   font-weight: 750;
   letter-spacing: 0.14em;
   text-transform: uppercase;
@@ -148,7 +185,7 @@ textarea:focus-visible {
   border: 1px solid transparent;
   border-radius: 11px;
   color: #c9ded2;
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 550;
   text-decoration: none;
   transition: background 150ms ease, color 150ms ease, transform 150ms ease;
@@ -174,7 +211,7 @@ textarea:focus-visible {
   border-radius: 8px;
   color: #b7d5c4;
   background: rgba(255, 255, 255, 0.08);
-  font-size: 12px;
+  font-size: 0.75rem;
 }
 
 .sidebar a.active .nav-icon {
@@ -189,7 +226,7 @@ textarea:focus-visible {
   margin-top: auto;
   padding: 14px 10px 4px;
   color: #a8c4b5;
-  font-size: 11px;
+  font-size: 0.6875rem;
 }
 
 .online-dot {
@@ -220,14 +257,14 @@ textarea:focus-visible {
 
 .topbar-title {
   margin: 0;
-  font-size: 15px;
+  font-size: 0.9375rem;
   font-weight: 700;
 }
 
 .topbar-kicker {
   margin: 0 0 3px;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 0.625rem;
   font-weight: 750;
   letter-spacing: 0.12em;
   text-transform: uppercase;
@@ -246,7 +283,7 @@ textarea:focus-visible {
   border-radius: 999px;
   color: var(--muted);
   background: var(--surface);
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 650;
 }
 
@@ -291,7 +328,7 @@ textarea:focus-visible {
 .eyebrow {
   margin: 0 0 8px;
   color: var(--brand);
-  font-size: 10px;
+  font-size: 0.625rem;
   font-weight: 800;
   letter-spacing: 0.14em;
   text-transform: uppercase;
@@ -301,7 +338,7 @@ textarea:focus-visible {
 .welcome-panel h1 {
   margin: 0;
   color: var(--ink);
-  font-size: clamp(26px, 4vw, 36px);
+  font-size: clamp(1.625rem, 4vw, 2.25rem);
   letter-spacing: -0.035em;
   line-height: 1.15;
 }
@@ -310,7 +347,7 @@ textarea:focus-visible {
   max-width: 650px;
   margin: 10px 0 0;
   color: var(--muted);
-  font-size: 14px;
+  font-size: 0.875rem;
   line-height: 1.7;
 }
 
@@ -353,7 +390,7 @@ textarea:focus-visible {
   max-width: 540px;
   margin: 14px 0 23px;
   color: #d4edde;
-  font-size: 14px;
+  font-size: 0.875rem;
   line-height: 1.7;
 }
 
@@ -368,7 +405,7 @@ textarea:focus-visible {
   border-radius: 10px;
   color: #fff;
   background: var(--brand);
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 700;
   text-decoration: none;
   cursor: pointer;
@@ -407,14 +444,14 @@ textarea:focus-visible {
 
 .section-heading h2 {
   margin: 0;
-  font-size: 17px;
+  font-size: 1.0625rem;
   letter-spacing: -0.02em;
 }
 
 .section-heading p {
   margin: 5px 0 0;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 0.75rem;
 }
 
 .feature-grid {
@@ -459,18 +496,18 @@ textarea:focus-visible {
   border-radius: 11px;
   color: var(--brand-dark);
   background: var(--brand-light);
-  font-size: 16px;
+  font-size: 1rem;
 }
 
 .feature-card h3 {
   margin: 0;
-  font-size: 14px;
+  font-size: 0.875rem;
 }
 
 .feature-card p {
   margin: 7px 0 0;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 1.6;
 }
 
@@ -478,7 +515,7 @@ textarea:focus-visible {
   margin-top: auto;
   padding-top: 16px;
   color: var(--brand);
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 750;
 }
 
@@ -490,13 +527,13 @@ textarea:focus-visible {
 
 .panel-title {
   margin: 0;
-  font-size: 15px;
+  font-size: 0.9375rem;
 }
 
 .panel-copy {
   margin: 8px 0 0;
   color: var(--muted);
-  font-size: 13px;
+  font-size: 0.8125rem;
   line-height: 1.65;
 }
 
@@ -509,13 +546,13 @@ textarea:focus-visible {
 .field label,
 .field-label {
   color: var(--ink);
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 700;
 }
 
 .field small {
   color: var(--muted);
-  font-size: 11px;
+  font-size: 0.6875rem;
   line-height: 1.5;
 }
 
@@ -565,14 +602,14 @@ textarea:focus-visible {
 
 .result-panel h2 {
   margin: 0 0 12px;
-  font-size: 14px;
+  font-size: 0.875rem;
 }
 
 .generated-content {
   margin: 0;
   color: var(--ink);
   font-family: inherit;
-  font-size: 13px;
+  font-size: 0.8125rem;
   line-height: 1.75;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -585,21 +622,21 @@ textarea:focus-visible {
   padding: 18px;
   color: var(--muted);
   text-align: center;
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 1.6;
 }
 
 .status-message {
   margin: 14px 0 0;
   color: var(--brand);
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 1.5;
 }
 
 .error-message {
   margin: 14px 0 0;
   color: var(--danger);
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 1.5;
 }
 
@@ -641,19 +678,19 @@ textarea:focus-visible {
   border-radius: 13px;
   color: var(--brand);
   background: var(--surface);
-  font-size: 20px;
+  font-size: 1.25rem;
 }
 
 .upload-zone strong {
   display: block;
-  font-size: 13px;
+  font-size: 0.8125rem;
 }
 
 .upload-zone span {
   display: block;
   margin-top: 6px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 0.6875rem;
 }
 
 .book-list {
@@ -683,7 +720,7 @@ textarea:focus-visible {
   border-radius: 8px;
   color: var(--brand-dark);
   background: var(--brand-light);
-  font-size: 10px;
+  font-size: 0.625rem;
   font-weight: 800;
 }
 
@@ -695,7 +732,7 @@ textarea:focus-visible {
 .book-item-main strong {
   display: block;
   overflow: hidden;
-  font-size: 12px;
+  font-size: 0.75rem;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -704,7 +741,7 @@ textarea:focus-visible {
   display: block;
   margin-top: 4px;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 0.625rem;
 }
 
 .icon-button {
@@ -746,7 +783,7 @@ textarea:focus-visible {
   border-radius: 12px;
   color: var(--ink);
   background: var(--surface-soft);
-  font-size: 13px;
+  font-size: 0.8125rem;
   line-height: 1.6;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -761,7 +798,7 @@ textarea:focus-visible {
 .chat-status {
   margin: 0;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 0.75rem;
 }
 
 .chat-form {
@@ -801,7 +838,7 @@ textarea:focus-visible {
   border-radius: 10px;
   color: var(--ink);
   background: var(--surface);
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 600;
 }
 
@@ -816,7 +853,7 @@ textarea:focus-visible {
   border-radius: 11px;
   background: var(--brand-light);
   color: var(--brand-dark);
-  font-size: 12px;
+  font-size: 0.75rem;
 }
 
 .transcript-review-actions {
@@ -839,13 +876,13 @@ textarea:focus-visible {
 
 .settings-row strong {
   display: block;
-  font-size: 13px;
+  font-size: 0.8125rem;
 }
 
 .settings-row p {
   margin: 5px 0 0;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 0.6875rem;
   line-height: 1.5;
 }
 
@@ -992,12 +1029,12 @@ textarea:focus-visible {
 
 .stat-label {
   color: var(--muted);
-  font-size: 11px;
+  font-size: 0.6875rem;
 }
 
 .stat-card strong {
   color: var(--ink);
-  font-size: 24px;
+  font-size: 1.5rem;
   letter-spacing: -0.04em;
 }
 
@@ -1015,7 +1052,7 @@ textarea:focus-visible {
   gap: 10px;
   padding: 11px 0;
   border-top: 1px solid var(--line);
-  font-size: 12px;
+  font-size: 0.75rem;
 }
 
 .activity-dot {
@@ -1029,7 +1066,7 @@ textarea:focus-visible {
 .activity-list time {
   margin-left: auto;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 0.625rem;
 }
 
 .recent-panel {
@@ -1048,7 +1085,7 @@ textarea:focus-visible {
 .refresh-button {
   min-height: 35px;
   padding: 0 11px;
-  font-size: 11px;
+  font-size: 0.6875rem;
 }
 
 .settings-panel {
@@ -1076,7 +1113,7 @@ textarea:focus-visible {
 .confirm-panel p {
   margin: 0 0 13px;
   color: var(--ink);
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 1.6;
 }
 
@@ -1107,7 +1144,7 @@ textarea:focus-visible {
 .quiz-question legend {
   padding: 0 4px;
   color: var(--ink);
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 700;
   line-height: 1.5;
 }
@@ -1127,7 +1164,7 @@ textarea:focus-visible {
   border-radius: 9px;
   color: var(--ink);
   cursor: pointer;
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 1.5;
 }
 
@@ -1148,13 +1185,13 @@ textarea:focus-visible {
 .quiz-option strong {
   margin-left: auto;
   color: var(--brand-dark);
-  font-size: 10px;
+  font-size: 0.625rem;
 }
 
 .quiz-explanation {
   margin: 10px 0 0;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 0.6875rem;
   line-height: 1.6;
 }
 
@@ -1163,7 +1200,7 @@ textarea:focus-visible {
   border-radius: 10px;
   color: var(--brand-dark);
   background: var(--brand-light);
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 750;
 }
 
@@ -1176,7 +1213,7 @@ textarea:focus-visible {
   display: flex;
   justify-content: space-between;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 0.6875rem;
 }
 
 .flashcard-face {
@@ -1199,13 +1236,13 @@ textarea:focus-visible {
 }
 
 .flashcard-face strong {
-  font-size: 16px;
+  font-size: 1rem;
   line-height: 1.6;
 }
 
 .flashcard-hint {
   color: var(--brand);
-  font-size: 10px;
+  font-size: 0.625rem;
   font-weight: 800;
   letter-spacing: 0.12em;
 }
@@ -1224,12 +1261,12 @@ textarea:focus-visible {
   gap: 9px;
   color: var(--muted);
   text-align: center;
-  font-size: 12px;
+  font-size: 0.75rem;
 }
 
 .chat-welcome strong {
   color: var(--ink);
-  font-size: 14px;
+  font-size: 0.875rem;
 }
 
 .chat-welcome .feature-icon {
@@ -1250,7 +1287,7 @@ textarea:focus-visible {
   color: var(--muted);
   background: var(--surface);
   cursor: pointer;
-  font-size: 10px;
+  font-size: 0.625rem;
   transition: border-color 140ms ease, color 140ms ease;
 }
 
@@ -1262,7 +1299,7 @@ textarea:focus-visible {
 .privacy-note {
   margin: 0;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 0.625rem;
   text-align: center;
 }
 
@@ -1291,7 +1328,7 @@ textarea:focus-visible {
 .result-meta {
   margin: 4px 0 0;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 0.6875rem;
 }
 
 .saved-attempts {
@@ -1302,7 +1339,7 @@ textarea:focus-visible {
 
 .saved-attempts h3 {
   margin: 0;
-  font-size: 13px;
+  font-size: 0.8125rem;
 }
 
 .tutor-controls {
@@ -1326,7 +1363,7 @@ textarea:focus-visible {
   border-radius: 8px;
   color: var(--muted);
   background: transparent;
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 650;
   cursor: pointer;
 }
@@ -1355,7 +1392,7 @@ textarea:focus-visible {
 .mode-pill {
   padding: 2px 7px;
   border-radius: 999px;
-  font-size: 10px;
+  font-size: 0.625rem;
   font-weight: 650;
   color: var(--brand-dark);
   background: var(--brand-light);
@@ -1385,7 +1422,7 @@ textarea:focus-visible {
   border-radius: 999px;
   color: var(--brand-dark);
   background: var(--surface);
-  font-size: 10px;
+  font-size: 0.625rem;
   font-weight: 650;
 }
 
@@ -1406,7 +1443,7 @@ textarea:focus-visible {
   border-radius: 10px;
   background: var(--surface);
   color: var(--ink);
-  font-size: 11px;
+  font-size: 0.6875rem;
   line-height: 1.5;
 }
 
@@ -1430,7 +1467,7 @@ textarea:focus-visible {
 
 .flashcard-source {
   color: var(--muted);
-  font-size: 11px;
+  font-size: 0.6875rem;
 }
 
 .summary-view {
@@ -1440,13 +1477,13 @@ textarea:focus-visible {
 
 .summary-title {
   margin: 0;
-  font-size: 15px;
+  font-size: 0.9375rem;
   color: var(--brand-dark);
 }
 
 .summary-section h4 {
   margin: 0 0 6px;
-  font-size: 12px;
+  font-size: 0.75rem;
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--muted);
@@ -1454,7 +1491,7 @@ textarea:focus-visible {
 
 .summary-section p {
   margin: 0;
-  font-size: 13px;
+  font-size: 0.8125rem;
   line-height: 1.65;
 }
 
@@ -1475,7 +1512,7 @@ textarea:focus-visible {
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--surface-soft);
-  font-size: 12.5px;
+  font-size: 0.7812rem;
   line-height: 1.55;
 }
 
@@ -1485,14 +1522,14 @@ textarea:focus-visible {
   border-radius: 999px;
   background: var(--brand-light);
   color: var(--brand-dark);
-  font-size: 10px;
+  font-size: 0.625rem;
   font-weight: 700;
 }
 
 .summary-source {
   margin: 4px 0 0;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 0.6875rem;
 }
 
 .tool-layout-single {
@@ -1536,7 +1573,7 @@ textarea:focus-visible {
 
 .saved-card-title {
   margin: 10px 0 4px;
-  font-size: 15px;
+  font-size: 0.9375rem;
   line-height: 1.4;
 }
 
@@ -1552,7 +1589,7 @@ textarea:focus-visible {
   border-radius: 999px;
   background: var(--surface);
   color: var(--brand-dark);
-  font-size: 10px;
+  font-size: 0.625rem;
   font-weight: 650;
   cursor: pointer;
 }
@@ -1571,7 +1608,7 @@ textarea:focus-visible {
 
 .improvement-panel h3 {
   margin: 0;
-  font-size: 13px;
+  font-size: 0.8125rem;
 }
 
 .improvement-list {
@@ -1587,7 +1624,7 @@ textarea:focus-visible {
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 1.5;
 }
 
@@ -1617,7 +1654,7 @@ textarea:focus-visible {
 
 .summary-topic-card p {
   margin: 0;
-  font-size: 13px;
+  font-size: 0.8125rem;
   line-height: 1.6;
 }
 
@@ -1628,7 +1665,7 @@ textarea:focus-visible {
   border-radius: 8px;
   background: var(--surface);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -1658,7 +1695,7 @@ textarea:focus-visible {
 .mindmap-zoom-label {
   min-width: 44px;
   text-align: center;
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 600;
   color: var(--muted);
 }
@@ -1720,20 +1757,20 @@ textarea:focus-visible {
 
 .mindmap-node-text {
   fill: var(--ink);
-  font-size: 12.5px;
+  font-size: 0.7812rem;
   font-weight: 600;
   font-family: "Segoe UI", "Nirmala UI", system-ui, sans-serif;
 }
 
 .mindmap-node-text.is-root-text {
   fill: #ffffff;
-  font-size: 13.5px;
+  font-size: 0.8438rem;
   font-weight: 700;
 }
 
 .mindmap-node-page {
   fill: var(--muted);
-  font-size: 10.5px;
+  font-size: 0.6562rem;
   font-weight: 600;
 }
 
@@ -1755,7 +1792,7 @@ textarea:focus-visible {
 
 .mindmap-toggle-text {
   fill: #ffffff;
-  font-size: 10px;
+  font-size: 0.625rem;
   font-weight: 700;
   pointer-events: none;
 }
@@ -1777,20 +1814,20 @@ textarea:focus-visible {
 
 .mindmap-breadcrumb {
   margin: 0;
-  font-size: 11px;
+  font-size: 0.6875rem;
   color: var(--muted);
   line-height: 1.4;
 }
 
 .mindmap-inspector-title {
   margin: 0;
-  font-size: 17px;
+  font-size: 1.0625rem;
   color: var(--brand-dark);
 }
 
 .mindmap-inspector-summary {
   margin: 0;
-  font-size: 13.5px;
+  font-size: 0.8438rem;
   line-height: 1.6;
 }
 
@@ -1799,7 +1836,7 @@ textarea:focus-visible {
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--surface-soft);
-  font-size: 13px;
+  font-size: 0.8125rem;
   line-height: 1.6;
 }
 
@@ -1813,7 +1850,7 @@ textarea:focus-visible {
 
 .mindmap-detail-label {
   margin: 0 0 6px;
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.4px;
@@ -1847,13 +1884,13 @@ textarea:focus-visible {
 
 .srs-banner strong {
   display: block;
-  font-size: 14px;
+  font-size: 0.875rem;
 }
 
 .srs-banner-meta {
   margin: 4px 0 0;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 0.75rem;
 }
 
 .flashcard-status-row {
@@ -1867,7 +1904,7 @@ textarea:focus-visible {
   align-items: center;
   padding: 2px 9px;
   border-radius: 999px;
-  font-size: 10px;
+  font-size: 0.625rem;
   font-weight: 700;
   letter-spacing: 0.03em;
 }
@@ -1915,7 +1952,7 @@ textarea:focus-visible {
   margin: 0;
   text-align: center;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 600;
 }
 
@@ -1953,12 +1990,12 @@ textarea:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 700;
 }
 
 .srs-rate-interval {
-  font-size: 11px;
+  font-size: 0.6875rem;
   color: var(--muted);
   font-weight: 600;
 }
@@ -1968,7 +2005,7 @@ textarea:focus-visible {
   padding: 1px 5px;
   border-radius: 4px;
   border: 1px solid var(--line);
-  font-size: 10px;
+  font-size: 0.625rem;
   font-family: inherit;
   opacity: 0.8;
 }
@@ -2035,7 +2072,7 @@ textarea:focus-visible {
   border: 1px solid var(--line);
   border-radius: 999px;
   background: var(--surface-soft);
-  font-size: 12px;
+  font-size: 0.75rem;
 }
 
 .srs-filter-controls {
@@ -2116,7 +2153,7 @@ textarea:focus-visible {
 }
 
 .trend-pct {
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 700;
   color: var(--muted);
 }
@@ -2157,7 +2194,7 @@ textarea:focus-visible {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 10px;
+  font-size: 0.625rem;
   color: var(--muted);
 }
 
@@ -2185,7 +2222,7 @@ textarea:focus-visible {
 
 .weak-topic-head h3 {
   margin: 0;
-  font-size: 14px;
+  font-size: 0.875rem;
 }
 
 .accuracy-bar {
@@ -2207,7 +2244,7 @@ textarea:focus-visible {
   padding-left: 18px;
   display: grid;
   gap: 6px;
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 1.5;
 }
 
@@ -2237,7 +2274,7 @@ textarea:focus-visible {
   background: var(--surface);
   color: var(--brand-dark);
   font: inherit;
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 700;
   cursor: pointer;
   transition: border-color 140ms ease, background 140ms ease, transform 120ms ease;
@@ -2302,7 +2339,7 @@ textarea:focus-visible {
   border: 1px solid var(--line);
   background: var(--surface);
   color: var(--brand-dark);
-  font-size: 14px;
+  font-size: 0.875rem;
   font-weight: 800;
   font-variant-numeric: tabular-nums;
 }
@@ -2316,4 +2353,66 @@ textarea:focus-visible {
 [data-theme='dark'] .exam-clock.is-urgent {
   background: #7f1d1d;
   color: #fecaca;
+}
+
+.topbar-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.text-size-topbar {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  padding: 2px;
+  gap: 2px;
+}
+
+.topbar-text-btn {
+  min-width: 30px;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 0.75rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.topbar-text-btn:hover:not(:disabled) {
+  background: var(--brand-light);
+  color: var(--brand-dark);
+}
+
+.topbar-text-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.text-size-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.text-size-pill {
+  padding: 7px 14px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-soft);
+  color: var(--ink);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.text-size-pill.is-selected {
+  border-color: var(--brand);
+  background: var(--brand);
+  color: #ffffff;
 }

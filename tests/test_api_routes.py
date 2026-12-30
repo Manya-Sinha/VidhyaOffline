@@ -1,0 +1,401 @@
+"""Comprehensive offline test suite for Vidhya Offline backend routes.
+
+Uses isolated temporary SQLite DB, uploads directory, and LanceDB storage so running
+tests never modifies user data. Run with:
+    .\\.venv\\Scripts\\python.exe -m unittest discover -s tests -v
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import numpy as np
+import pymupdf as fitz
+
+# Configure isolated test paths BEFORE importing backend modules.
+_TEMP_ROOT = Path(tempfile.mkdtemp(prefix="vidhya_test_suite_"))
+_TEST_DB = _TEMP_ROOT / "test_vidhya.db"
+os.environ["DB_URL"] = f"sqlite:///{_TEST_DB.as_posix()}"
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from backend import db as db_mod  # noqa: E402
+from backend import main as main_mod  # noqa: E402
+from backend import rag as rag_mod  # noqa: E402
+from backend.routes import documents as docs_route  # noqa: E402
+from backend.routes import materials as materials_route  # noqa: E402
+from backend.routes import ai as ai_route  # noqa: E402
+from backend import study_tools as study_route  # noqa: E402
+
+# Redirect filesystem storage dirs to isolated temp folders
+_TEST_UPLOADS = _TEMP_ROOT / "uploads"
+_TEST_LANCE = _TEMP_ROOT / "lancedb"
+_TEST_UPLOADS.mkdir(parents=True, exist_ok=True)
+_TEST_LANCE.mkdir(parents=True, exist_ok=True)
+rag_mod.UPLOAD_DIR = _TEST_UPLOADS
+docs_route.UPLOAD_DIR = _TEST_UPLOADS
+rag_mod.LANCEDB_DIR = _TEST_LANCE
+rag_mod._lancedb_table = None
+db_mod.init_db()
+
+
+def _make_sample_pdf_bytes(text: str) -> bytes:
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((50, 70), text, fontsize=12)
+    raw = doc.tobytes()
+    doc.close()
+    return raw
+
+
+def _make_scanned_english_pdf_bytes() -> bytes:
+    """Create a pure image-only PDF with zero selectable text to verify OCR indexing."""
+    img_doc = fitz.open()
+    p = img_doc.new_page(width=560, height=220)
+    p.insert_htmlbox(
+        fitz.Rect(24, 24, 536, 196),
+        "<div style='font-family: Arial, sans-serif; font-size: 16pt;'>"
+        "<h3>Chapter 2: Photosynthesis</h3>"
+        "<p>Green plants absorb sunlight using chlorophyll in leaves and produce glucose.</p>"
+        "</div>",
+    )
+    pix = p.get_pixmap(dpi=160)
+    jpg_bytes = pix.tobytes("jpeg", jpg_quality=85)
+    img_doc.close()
+
+    scanned = fitz.open()
+    sp = scanned.new_page(width=560, height=220)
+    sp.insert_image(sp.rect, stream=jpg_bytes)
+    raw = scanned.tobytes()
+    scanned.close()
+    return raw
+
+
+def _make_wav_bytes(samples: np.ndarray, sr: int = 16000) -> bytes:
+    pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+    return buf.getvalue()
+
+
+class VidhyaBackendRoutesTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.client = TestClient(main_mod.app)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        try:
+            cls.client.close()
+        finally:
+            shutil.rmtree(_TEMP_ROOT, ignore_errors=True)
+
+    def test_01_health_and_frontend_shell(self) -> None:
+        resp = self.client.get("/health")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json().get("status"), "ok")
+
+        # Unknown /api path must 404 rather than falling back to index.html
+        resp_404 = self.client.get("/api/nonexistent_endpoint")
+        self.assertEqual(resp_404.status_code, 404)
+
+    def test_02_state_and_quiz_attempts_lifecycle(self) -> None:
+        r_bad = self.client.put("/api/state/bad_key", json={"data": {}})
+        self.assertEqual(r_bad.status_code, 400)
+
+        r_put = self.client.put(
+            "/api/state/profile",
+            json={"data": {"grade": 7, "language": "Hindi"}, "updatedAt": "2026-12-30T10:00:00Z"},
+        )
+        self.assertEqual(r_put.status_code, 200)
+        self.assertTrue(r_put.json()["ok"])
+
+        r_attempt = self.client.post(
+            "/api/quiz-attempts",
+            json={
+                "quizId": "q-route-1",
+                "filename": "biology.pdf",
+                "topic": "Cell Structure",
+                "score": 1,
+                "total": 2,
+                "answers": {"0": 0, "1": 1},
+                "questions": [
+                    {
+                        "question": "What controls the cell?",
+                        "options": ["Nucleus", "Ribosome", "Wall", "Vacuole"],
+                        "answer": 0,
+                        "source_reference": "biology.pdf, Page 1",
+                    },
+                    {
+                        "question": "Where is ATP made?",
+                        "options": ["Mitochondria", "Nucleus", "Cytoplasm", "Membrane"],
+                        "answer": 0,
+                        "source_reference": "biology.pdf, Page 2",
+                    },
+                ],
+            },
+        )
+        self.assertEqual(r_attempt.status_code, 200)
+
+        r_get = self.client.get("/api/state")
+        self.assertEqual(r_get.status_code, 200)
+        payload = r_get.json()
+        self.assertEqual(payload["states"]["profile"]["data"]["grade"], 7)
+        self.assertTrue(any(a["quizId"] == "q-route-1" for a in payload["quizAttempts"]))
+
+        r_prog = self.client.get("/api/progress")
+        self.assertEqual(r_prog.status_code, 200)
+        prog = r_prog.json()
+        weak = [t for t in prog["weakTopics"] if t["topic"] == "Cell Structure"]
+        self.assertEqual(len(weak), 1)
+        self.assertEqual(weak[0]["accuracy"], 50)
+
+        r_del = self.client.delete("/api/state?key=quiz")
+        self.assertEqual(r_del.status_code, 200)
+
+    def test_03_documents_upload_ocr_and_rag(self) -> None:
+        # Reject invalid extension
+        r_bad_ext = self.client.post(
+            "/api/documents/upload",
+            files={"file": ("notes.txt", b"hello", "text/plain")},
+        )
+        self.assertEqual(r_bad_ext.status_code, 400)
+
+        # Reject path traversal
+        r_bad_name = self.client.get("/api/documents/text?filename=../secret.pdf")
+        self.assertEqual(r_bad_name.status_code, 400)
+
+        pdf_bytes = _make_sample_pdf_bytes(
+            "Photosynthesis is the process by which green plants convert sunlight into chemical energy. "
+            "Chlorophyll pigments in chloroplasts absorb red and blue light, releasing oxygen as a byproduct."
+        )
+        r_up = self.client.post(
+            "/api/documents/upload",
+            files={"file": ("plants_unit1.pdf", pdf_bytes, "application/pdf")},
+        )
+        self.assertEqual(r_up.status_code, 200, r_up.text)
+        up_json = r_up.json()
+        self.assertTrue(up_json["indexed"])
+        self.assertEqual(up_json["pageCount"], 1)
+
+        r_list = self.client.get("/api/documents")
+        self.assertEqual(r_list.status_code, 200)
+        docs = r_list.json().get("documents", [])
+        self.assertTrue(any(d["filename"] == "plants_unit1.pdf" for d in docs))
+
+        r_txt = self.client.get("/api/documents/text?filename=plants_unit1.pdf")
+        self.assertEqual(r_txt.status_code, 200)
+        self.assertIn("Photosynthesis", r_txt.json()["text"])
+
+        r_sec = self.client.get("/api/study/sections?filename=plants_unit1.pdf")
+        self.assertEqual(r_sec.status_code, 200)
+        self.assertGreaterEqual(r_sec.json()["totalPages"], 1)
+        self.assertGreaterEqual(r_sec.json()["chunkCount"], 1)
+
+        # Also test scanned image-only PDF upload -> automatic offline OCR indexing
+        scanned_bytes = _make_scanned_english_pdf_bytes()
+        r_scan = self.client.post(
+            "/api/documents/upload",
+            files={"file": ("scanned_plants.pdf", scanned_bytes, "application/pdf")},
+        )
+        self.assertEqual(r_scan.status_code, 200, r_scan.text)
+        self.assertEqual(r_scan.json()["ocrPages"], 1)
+
+    def test_04_materials_crud_and_pdf_export(self) -> None:
+        r_bad_kind = self.client.post(
+            "/api/materials",
+            json={"kind": "unknown", "title": "x", "data": {}},
+        )
+        self.assertEqual(r_bad_kind.status_code, 400)
+
+        exam_data = {
+            "title": "Exam Prep",
+            "durationMinutes": 10,
+            "key_points": [{"point": "Chlorophyll traps light energy.", "page": 1}],
+            "likely_questions": [
+                {"question": "Define photosynthesis.", "marks": 2, "question_type": "Short Answer", "model_answer": "Conversion of light to chemical energy.", "page": 1}
+            ],
+            "timed_test": [
+                {"question": "Which organelle performs photosynthesis?", "options": ["Chloroplast", "Nucleus", "Golgi", "Lysosome"], "answer": 0, "explanation": "Chloroplasts contain chlorophyll.", "page": 1}
+            ],
+        }
+        r_save = self.client.post(
+            "/api/materials",
+            json={"kind": "exam", "title": "Chapter 1 Exam Pack", "sourceBook": "plants_unit1.pdf", "data": exam_data},
+        )
+        self.assertEqual(r_save.status_code, 200)
+        mat_id = r_save.json()["id"]
+
+        r_list = self.client.get("/api/materials")
+        self.assertEqual(r_list.status_code, 200)
+        mats = r_list.json().get("materials", [])
+        self.assertTrue(any(item["id"] == mat_id for item in mats))
+
+        r_pdf = self.client.post(
+            "/api/export/pdf",
+            json={"kind": "exam", "title": "Chapter 1 Exam Pack", "sourceBook": "plants_unit1.pdf", "data": exam_data, "includeAnswers": True},
+        )
+        self.assertEqual(r_pdf.status_code, 200)
+        self.assertTrue(r_pdf.content.startswith(b"%PDF"))
+
+        r_del = self.client.delete(f"/api/materials/{mat_id}")
+        self.assertEqual(r_del.status_code, 200)
+
+    def test_05_srs_flashcard_routes(self) -> None:
+        cards = [
+            {"front": "What is chlorophyll?", "back": "Green pigment in leaves.", "card_type": "Definition", "page": 1}
+        ]
+        r_enr = self.client.post("/api/flashcards/srs/enroll", json={"cards": cards, "sourceBook": "plants_unit1.pdf"})
+        self.assertEqual(r_enr.status_code, 200)
+        key = r_enr.json()["enrolled"][0]["cardKey"]
+
+        r_rev = self.client.post("/api/flashcards/srs/review", json={"cardKey": key, "rating": "good"})
+        self.assertEqual(r_rev.status_code, 200)
+        self.assertEqual(r_rev.json()["card"]["intervalLabel"], "1d")
+
+        r_bad = self.client.post("/api/flashcards/srs/review", json={"cardKey": key, "rating": "bogus"})
+        self.assertEqual(r_bad.status_code, 400)
+
+        r_due = self.client.get("/api/flashcards/srs?due_only=true")
+        self.assertEqual(r_due.status_code, 200)
+
+        r_del = self.client.delete(f"/api/flashcards/srs/{key}")
+        self.assertEqual(r_del.status_code, 200)
+
+    def test_06_study_and_ai_routes_with_mocked_llm(self) -> None:
+        docs = self.client.get("/api/documents").json().get("documents", [])
+        if not any(d["filename"] == "plants_unit1.pdf" for d in docs):
+            pdf_bytes = _make_sample_pdf_bytes(
+                "Photosynthesis is the process by which green plants convert sunlight into chemical energy. "
+                "Chlorophyll pigments in chloroplasts absorb red and blue light, releasing oxygen as a byproduct."
+            )
+            self.client.post(
+                "/api/documents/upload",
+                files={"file": ("plants_unit1.pdf", pdf_bytes, "application/pdf")},
+            )
+        mock_flashcards = json.dumps({
+            "cards": [
+                {"front": "What converts sunlight into chemical energy?", "back": "Photosynthesis in green plants converts sunlight into chemical energy.", "card_type": "Concept", "page_number": 1}
+            ]
+        })
+        mock_quiz = json.dumps({
+            "questions": [
+                {
+                    "question": "Which pigment in green plants absorbs light during photosynthesis?",
+                    "correct_answer": "Chlorophyll pigments in chloroplasts",
+                    "wrong_options": ["Hemoglobin in blood", "Melanin in skin", "Keratin in hair"],
+                    "explanation": "Chlorophyll in chloroplasts absorbs light for photosynthesis.",
+                    "page_number": 1,
+                }
+            ]
+        })
+        mock_summary = json.dumps({
+            "title": "Photosynthesis Notes",
+            "overview": "Plants convert sunlight into chemical energy.",
+            "sections": [{"heading": "Light Absorption", "explanation": "Chlorophyll pigments absorb red and blue light.", "example_or_syntax": "6CO2 + 6H2O -> C6H12O6 + 6O2", "page_number": 1}],
+            "key_points": [{"point": "Oxygen is released as a byproduct.", "page_number": 1}],
+            "definitions_and_examples": [{"term": "Chlorophyll", "explanation": "Green pigment in chloroplasts.", "page_number": 1}],
+        })
+        mock_mindmap = json.dumps({
+            "title": "Photosynthesis Map",
+            "root": {
+                "label": "Photosynthesis",
+                "summary": "Plants make food using sunlight.",
+                "page_number": 1,
+                "children": [
+                    {"label": "Chlorophyll", "summary": "Pigment in chloroplasts.", "page_number": 1, "children": [{"label": "Red and Blue Light", "summary": "Absorbed wavelengths.", "page_number": 1}]},
+                    {"label": "Byproduct", "summary": "Oxygen released.", "page_number": 1, "children": [{"label": "Clean Air", "summary": "Supports respiration.", "page_number": 1}]},
+                ],
+            },
+        })
+        mock_exam_pack = json.dumps({
+            "title": "Unit 1 Exam Pack",
+            "key_points": [{"point": "Green plants use chlorophyll to convert sunlight.", "page_number": 1}],
+            "likely_questions": [{"question": "Explain the role of chlorophyll in photosynthesis.", "marks": 2, "question_type": "Short Answer", "model_answer": "Chlorophyll in chloroplasts absorbs light energy.", "page_number": 1}],
+        })
+
+        with patch.object(study_route, "call_ollama_chat", new_callable=AsyncMock) as mock_study_llm:
+            mock_study_llm.return_value = mock_flashcards
+            rf = self.client.post("/api/study/flashcards", json={"filename": "plants_unit1.pdf", "count": 1})
+            self.assertEqual(rf.status_code, 200, rf.text)
+            self.assertEqual(len(rf.json()["cards"]), 1)
+
+            mock_study_llm.return_value = mock_quiz
+            rq = self.client.post("/api/study/quiz", json={"filename": "plants_unit1.pdf", "count": 1})
+            self.assertEqual(rq.status_code, 200, rq.text)
+            self.assertEqual(len(rq.json()["questions"]), 1)
+
+            mock_study_llm.return_value = mock_summary
+            rs = self.client.post("/api/study/summary", json={"filename": "plants_unit1.pdf"})
+            self.assertEqual(rs.status_code, 200, rs.text)
+            self.assertEqual(rs.json()["title"], "Photosynthesis Notes")
+
+            mock_study_llm.return_value = mock_mindmap
+            rm = self.client.post("/api/study/mindmap", json={"filename": "plants_unit1.pdf"})
+            self.assertEqual(rm.status_code, 200, rm.text)
+            self.assertEqual(rm.json()["root"]["label"], "Photosynthesis")
+
+            mock_study_llm.side_effect = [mock_exam_pack, mock_quiz]
+            re_res = self.client.post("/api/study/exam-revision", json={"filename": "plants_unit1.pdf", "count": 3, "durationMinutes": 5})
+            self.assertEqual(re_res.status_code, 200, re_res.text)
+            self.assertEqual(len(re_res.json()["key_points"]), 1)
+            self.assertEqual(len(re_res.json()["likely_questions"]), 1)
+
+        with patch.object(ai_route, "call_ollama_chat", new_callable=AsyncMock) as mock_ai:
+            mock_ai.return_value = "Plants absorb sunlight with chlorophyll to make energy."
+            rc = self.client.post(
+                "/api/ai/chat",
+                json={"mode": "textbook", "message": "How do plants make food with chlorophyll?", "filename": "plants_unit1.pdf", "action": "simpler"},
+            )
+            self.assertEqual(rc.status_code, 200, rc.text)
+            self.assertGreater(len(rc.json()["sources"]), 0)
+            self.assertIn("Page 1", rc.json()["answer"])
+
+    def test_07_speech_routes(self) -> None:
+        r_caps = self.client.get("/api/speech/capabilities")
+        self.assertEqual(r_caps.status_code, 200)
+        caps = r_caps.json()
+        self.assertIn("English", caps["languages"])
+        self.assertIn("Hindi", caps["languages"])
+        self.assertIn("Kannada", caps["languages"])
+
+        r_bad_lang = self.client.post(
+            "/api/speech/transcribe",
+            files={"file": ("a.wav", _make_wav_bytes(np.zeros(8000, np.float32)), "audio/wav")},
+            data={"language": "Martian"},
+        )
+        self.assertEqual(r_bad_lang.status_code, 400)
+
+        # Steady hum should cleanly reject without hallucinations
+        hum = (0.01 * np.sin(2 * np.pi * 60 * np.arange(32000) / 16000)).astype(np.float32)
+        r_hum = self.client.post(
+            "/api/speech/transcribe",
+            files={"file": ("hum.wav", _make_wav_bytes(hum), "audio/wav")},
+            data={"language": "Hindi"},
+        )
+        self.assertEqual(r_hum.status_code, 200)
+        self.assertEqual(r_hum.json()["text"], "")
+
+        # Optional TTS: English/Hindi produce WAV when installed; Kannada returns graceful 422 text-only notice
+        r_tts_kn = self.client.post("/api/speech/tts", json={"text": "ನಮಸ್ಕಾರ", "language": "Kannada"})
+        self.assertIn(r_tts_kn.status_code, (200, 422))
+
+        r_del_all = self.client.delete("/api/documents")
+        self.assertEqual(r_del_all.status_code, 200)
+
+
+if __name__ == "__main__":
+    unittest.main()
