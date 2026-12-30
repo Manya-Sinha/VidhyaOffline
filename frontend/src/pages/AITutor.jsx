@@ -305,6 +305,36 @@ function AITutor() {
     }
   }
 
+  function handleQuickFollowUp(index, entry, action) {
+    if (isSendingTutor || isRecording || isTranscribing) return;
+    let priorUserMsg = '';
+    for (let i = index - 1; i >= 0; i -= 1) {
+      if (messages[i]?.role === 'user' && messages[i]?.content) {
+        priorUserMsg = messages[i].content;
+        break;
+      }
+    }
+    const replyExcerpt = (entry.content || '').replace(/\s+/g, ' ').trim().slice(0, 240);
+    const label = action === 'simpler' ? 'Explain simpler' : 'Give an example';
+    const promptMsg = action === 'simpler'
+      ? `Please explain this more simply for me: ${priorUserMsg || replyExcerpt}`
+      : `Please give a concrete example to help me understand: ${priorUserMsg || replyExcerpt}`;
+    const retrievalQuery = [priorUserMsg, replyExcerpt.slice(0, 120)].filter(Boolean).join(' ').trim();
+    const contextPair = [
+      ...(priorUserMsg ? [{ role: 'user', content: priorUserMsg }] : []),
+      ...(entry.content ? [{ role: 'assistant', content: entry.content }] : []),
+    ];
+    const targetMode = entry.mode === 'textbook' && documents.length > 0 ? 'textbook' : 'general';
+    sendTutorMessage(promptMsg, {
+      action,
+      retrievalQuery,
+      displayMessage: priorUserMsg ? `${label}: ${priorUserMsg.slice(0, 70)}` : label,
+      mode: targetMode,
+      filename: targetMode === 'textbook' ? (entry.filename || selectedFilename) : null,
+      context: contextPair,
+    });
+  }
+
   async function handleSaveChat() {
     if (!messages.length || isSaving) return;
     setIsSaving(true);
@@ -559,6 +589,26 @@ function AITutor() {
                         );
                       })
                     )}
+                  </div>
+                )}
+                {entry.role === 'assistant' && !entry.isStreaming && entry.content && (
+                  <div className="tutor-followup-actions" role="group" aria-label="Follow-up actions">
+                    <button
+                      type="button"
+                      className="followup-chip"
+                      disabled={isSendingTutor || isRecording || isTranscribing}
+                      onClick={() => handleQuickFollowUp(index, entry, 'simpler')}
+                    >
+                      Explain simpler
+                    </button>
+                    <button
+                      type="button"
+                      className="followup-chip"
+                      disabled={isSendingTutor || isRecording || isTranscribing}
+                      onClick={() => handleQuickFollowUp(index, entry, 'example')}
+                    >
+                      Give an example
+                    </button>
                   </div>
                 )}
               </div>

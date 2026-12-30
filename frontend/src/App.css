@@ -2222,3 +2222,34 @@ textarea:focus-visible {
     grid-template-columns: 1fr;
   }
 }
+
+.tutor-followup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 8px;
+}
+
+.followup-chip {
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--brand-dark);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease, transform 120ms ease;
+}
+
+.followup-chip:hover:not(:disabled) {
+  border-color: var(--brand);
+  background: var(--brand-light);
+  transform: translateY(-1px);
+}
+
+.followup-chip:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}

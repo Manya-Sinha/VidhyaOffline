@@ -1,3 +1,4 @@
+import { useNavigate } from 'react-router-dom';
 import StudyGenerator from '../components/StudyGenerator';
 import { useStudy } from '../context/StudyContext';
 
@@ -17,14 +18,39 @@ function buildImprovementTopics(questions, answers) {
 }
 
 function QuizResult({ questions }) {
+  const navigate = useNavigate();
   const {
+    tools,
+    documents,
     quizUi,
     quizAttempts,
     selectQuizAnswer,
     submitQuiz,
     retryQuiz,
     openQuizAttempt,
+    sendTutorMessage,
   } = useStudy();
+  const sourceBook = tools.quiz?.generatedFrom || tools.quiz?.selectedFilename || '';
+
+  function openQuestionInTutor(question, action) {
+    const useTextbook = Boolean(sourceBook && documents.some((d) => d.filename === sourceBook));
+    const label = action === 'simpler' ? 'Explain simpler' : 'Give an example';
+    const correctAns = question.options?.[question.answer] || '';
+    sendTutorMessage(
+      action === 'simpler'
+        ? `Please explain this quiz question and its answer simply: ${question.question} (Correct answer: ${correctAns})`
+        : `Please give a clear example for this quiz concept: ${question.question} (Correct answer: ${correctAns})`,
+      {
+        action,
+        retrievalQuery: `${question.question} ${correctAns}`.trim(),
+        displayMessage: `${label}: ${question.question.slice(0, 70)}`,
+        mode: useTextbook ? 'textbook' : 'general',
+        filename: useTextbook ? sourceBook : null,
+        context: question.explanation ? [{ role: 'assistant', content: question.explanation }] : [],
+      }
+    );
+    navigate('/ai-tutor');
+  }
   const { answers, submitted, error } = quizUi;
   const score = typeof quizUi.score === 'number'
     ? quizUi.score
@@ -101,6 +127,22 @@ function QuizResult({ questions }) {
                   <strong>Source:</strong> {question.source_reference}
                 </p>
               )}
+              <div className="tutor-followup-actions">
+                <button
+                  type="button"
+                  className="followup-chip"
+                  onClick={() => openQuestionInTutor(question, 'simpler')}
+                >
+                  Explain simpler
+                </button>
+                <button
+                  type="button"
+                  className="followup-chip"
+                  onClick={() => openQuestionInTutor(question, 'example')}
+                >
+                  Give an example
+                </button>
+              </div>
             </div>
           )}
         </fieldset>

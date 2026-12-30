@@ -23,7 +23,9 @@ export async function askAi(
   mode = 'general',
   profile = null,
   context = [],
-  filename = null
+  filename = null,
+  action = '',
+  retrievalQuery = ''
 ) {
   const effectiveProfile = buildEffectiveProfile(profile);
 
@@ -36,6 +38,8 @@ export async function askAi(
       filename,
       context,
       profile: effectiveProfile,
+      action,
+      retrievalQuery,
     }),
   });
 
@@ -52,6 +56,8 @@ export async function streamAiChat({
   profile = null,
   context = [],
   filename = null,
+  action = '',
+  retrievalQuery = '',
   activity = 'AI study session',
   kind = 'question',
   signal,
@@ -71,6 +77,8 @@ export async function streamAiChat({
         filename,
         context,
         profile: effectiveProfile,
+        action,
+        retrievalQuery,
       }),
     });
   } catch (error) {
@@ -93,7 +101,7 @@ export async function streamAiChat({
   }
 
   if (!response.body) {
-    return askAi(message, activity, kind, mode, profile, context, filename);
+    return askAi(message, activity, kind, mode, profile, context, filename, action, retrievalQuery);
   }
 
   const reader = response.body.getReader();

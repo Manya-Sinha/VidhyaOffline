@@ -660,30 +660,33 @@ export function StudyProvider({ children }) {
     tutorAbortRef.current?.abort();
   }, []);
 
-  const sendTutorMessage = useCallback(async (rawQuestion) => {
+  const sendTutorMessage = useCallback(async (rawQuestion, options = {}) => {
     const currentTutor = tutorRef.current;
     const question = (rawQuestion ?? currentTutor.draft).trim();
     if (!question || isSendingTutor) return;
 
-    if (currentTutor.mode === 'textbook' && documents.length === 0) {
+    const effectiveMode = options.mode || currentTutor.mode;
+    if (effectiveMode === 'textbook' && documents.length === 0) {
       setTutorError('Upload a PDF textbook in My Books before asking in Textbook mode.');
       return;
     }
 
-    const activeFilename = currentTutor.mode === 'textbook'
-      ? (currentTutor.selectedFilename || documents[0]?.filename || 'all')
+    const activeFilename = effectiveMode === 'textbook'
+      ? (options.filename || currentTutor.selectedFilename || documents[0]?.filename || 'all')
       : null;
 
-    const priorHistory = (currentTutor.messages || [])
-      .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && m.content)
-      .slice(-6)
-      .map((m) => ({ role: m.role, content: m.content }));
+    const priorHistory = Array.isArray(options.context)
+      ? options.context
+      : (currentTutor.messages || [])
+        .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && m.content)
+        .slice(-6)
+        .map((m) => ({ role: m.role, content: m.content }));
 
     const nowIso = new Date().toISOString();
     const userMsg = {
       role: 'user',
-      content: question,
-      mode: currentTutor.mode,
+      content: (options.displayMessage || question).trim(),
+      mode: effectiveMode,
       filename: activeFilename,
       createdAt: nowIso,
     };
@@ -691,7 +694,7 @@ export function StudyProvider({ children }) {
       role: 'assistant',
       content: '',
       sources: [],
-      mode: currentTutor.mode,
+      mode: effectiveMode,
       filename: activeFilename,
       isStreaming: true,
       createdAt: nowIso,
@@ -700,6 +703,8 @@ export function StudyProvider({ children }) {
     const messagesWithUser = [...currentTutor.messages, userMsg];
     setTutor((prev) => ({
       ...prev,
+      mode: effectiveMode,
+      selectedFilename: activeFilename || prev.selectedFilename,
       messages: [...messagesWithUser, placeholderAssistant],
       draft: '',
       updatedAt: nowIso,
@@ -715,12 +720,14 @@ export function StudyProvider({ children }) {
     try {
       const aiResponse = await streamAiChat({
         message: question,
-        activity: currentTutor.mode === 'textbook' ? `Textbook question (${activeFilename})` : 'AI Tutor question',
+        activity: options.activity || (effectiveMode === 'textbook' ? `Textbook question (${activeFilename})` : 'AI Tutor question'),
         kind: 'question',
-        mode: currentTutor.mode,
+        mode: effectiveMode,
         profile,
         context: priorHistory,
         filename: activeFilename,
+        action: options.action || '',
+        retrievalQuery: options.retrievalQuery || '',
         signal: controller.signal,
         onSources: (sources) => {
           tutorStreamedSourcesRef.current = sources;
@@ -751,7 +758,7 @@ export function StudyProvider({ children }) {
         role: 'assistant',
         content: aiResponse.answer,
         sources: aiResponse.sources || tutorStreamedSourcesRef.current || [],
-        mode: currentTutor.mode,
+        mode: effectiveMode,
         filename: activeFilename,
         createdAt: finishedAt,
       };
@@ -775,7 +782,7 @@ export function StudyProvider({ children }) {
                 role: 'assistant',
                 content: `${partial}\n\n[Stopped]`,
                 sources: tutorStreamedSourcesRef.current || [],
-                mode: currentTutor.mode,
+                mode: effectiveMode,
                 filename: activeFilename,
                 createdAt: finishedAt,
               },

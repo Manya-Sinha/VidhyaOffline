@@ -29,6 +29,8 @@ class ChatRequest(BaseModel):
     filename: str | None = None
     context: list[dict[str, Any]] = []
     profile: StudentProfile | None = None
+    action: str = ""  # "", "simpler", "example"
+    retrievalQuery: str = ""
 
 
 class ChatResponse(BaseModel):
@@ -216,22 +218,60 @@ def _format_source_citations(chunks: list[dict[str, Any]]) -> list[dict[str, Any
     ]
 
 
+def _action_guidance(action: str, grade: int, language: str) -> str:
+    act = (action or "").strip().lower()
+    if act == "simpler":
+        return (
+            f"\nACTION REQUESTED: EXPLAIN SIMPLER.\n"
+            f"- Rewrite the previous explanation in MUCH simpler everyday words suitable for a Class {grade} student.\n"
+            "- Use short, friendly sentences and clear bullet points.\n"
+            "- Explain or replace any technical words in plain language.\n"
+            f"- Keep the reply in {language}."
+        )
+    if act == "example":
+        return (
+            f"\nACTION REQUESTED: GIVE AN EXAMPLE.\n"
+            f"- Give 1 or 2 concrete, easy-to-picture real-life or textbook-grounded examples for a Class {grade} student.\n"
+            "- Walk through the example step by step so the idea clicks right away.\n"
+            f"- Keep the reply in {language}."
+        )
+    return ""
+
+
+def _resolve_retrieval_query(req: ChatRequest) -> str:
+    explicit = (req.retrievalQuery or "").strip()
+    if explicit:
+        return explicit
+    msg = (req.message or "").strip()
+    if (req.action or "").strip():
+        prior_users = [
+            str(m.get("content") or "").strip()
+            for m in (req.context or [])
+            if isinstance(m, dict) and m.get("role") == "user" and str(m.get("content") or "").strip()
+        ]
+        if prior_users:
+            return f"{prior_users[-1]} {msg}".strip()
+    return msg
+
+
 def _prepare_chat_turn(req: ChatRequest) -> tuple[list[dict[str, str]], list[dict[str, Any]], str | None]:
     prof = req.profile or StudentProfile()
     system_prompt = build_system_prompt(req.mode, prof)
     user_content = req.message
     sources: list[dict[str, Any]] = []
+    action_note = _action_guidance(req.action, prof.grade, prof.language)
 
     if req.mode == "general":
         user_content = (
             f"STUDENT QUESTION: {req.message}\n\n"
             f"{_grade_short_reminder(prof.grade)} "
-            "Provide a clear, thorough, and helpful explanation with an example."
+            + (action_note if action_note else "Provide a clear, thorough, and helpful explanation with an example.")
         )
     elif req.mode == "textbook":
         target_file = req.filename if req.filename and req.filename != "all" else None
+        retrieval_q = _resolve_retrieval_query(req)
         try:
-            raw_chunks = retrieve_relevant_chunks(req.message, filename=target_file, top_k=6)
+            raw_chunks = retrieve_relevant_chunks(retrieval_q, filename=target_file, top_k=6)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -251,9 +291,14 @@ def _prepare_chat_turn(req: ChatRequest) -> tuple[list[dict[str, str]], list[dic
             f"TEXTBOOK EXCERPTS:\n{context_block}\n\n"
             f"STUDENT QUESTION: {req.message}\n\n"
             f"{_grade_short_reminder(prof.grade)} "
-            "Answer thoroughly using ONLY facts from the TEXTBOOK EXCERPTS above, explaining the concept clearly "
-            "with step-by-step reasoning and citing the exact book name and page number(s)."
+            + (
+                action_note
+                if action_note
+                else "Answer thoroughly using ONLY facts from the TEXTBOOK EXCERPTS above, explaining the concept clearly with step-by-step reasoning and citing the exact book name and page number(s)."
+            )
         )
+        if action_note:
+            user_content += " Use facts from TEXTBOOK EXCERPTS above and keep book and page citations."
         sources = _format_source_citations(chunks)
 
     history = _build_history_messages(req.context)

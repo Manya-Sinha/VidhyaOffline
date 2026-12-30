@@ -1,6 +1,32 @@
+import { useNavigate } from 'react-router-dom';
 import StudyGenerator from '../components/StudyGenerator';
+import { useStudy } from '../context/StudyContext';
 
 function SummaryView({ result }) {
+  const navigate = useNavigate();
+  const { tools, documents, sendTutorMessage } = useStudy();
+  const sourceBook = tools.summarizer?.generatedFrom || tools.summarizer?.selectedFilename || '';
+
+  function openInTutor(sec, action) {
+    const useTextbook = Boolean(sourceBook && documents.some((d) => d.filename === sourceBook));
+    const label = action === 'simpler' ? 'Explain simpler' : 'Give an example';
+    const topicText = sec.heading || sec.explanation?.slice(0, 80) || 'this topic';
+    sendTutorMessage(
+      action === 'simpler'
+        ? `Please explain "${topicText}" more simply.`
+        : `Please give a concrete example of "${topicText}".`,
+      {
+        action,
+        retrievalQuery: `${topicText} ${(sec.explanation || '').slice(0, 120)}`.trim(),
+        displayMessage: `${label}: ${topicText}`,
+        mode: useTextbook ? 'textbook' : 'general',
+        filename: useTextbook ? sourceBook : null,
+        context: sec.explanation ? [{ role: 'assistant', content: `${sec.heading}: ${sec.explanation}` }] : [],
+      }
+    );
+    navigate('/ai-tutor');
+  }
+
   if (typeof result === 'string') {
     return <pre className="generated-content">{result}</pre>;
   }
@@ -28,6 +54,22 @@ function SummaryView({ result }) {
                 {sec.example_or_syntax && (
                   <pre className="summary-code">{sec.example_or_syntax}</pre>
                 )}
+                <div className="tutor-followup-actions">
+                  <button
+                    type="button"
+                    className="followup-chip"
+                    onClick={() => openInTutor(sec, 'simpler')}
+                  >
+                    Explain simpler
+                  </button>
+                  <button
+                    type="button"
+                    className="followup-chip"
+                    onClick={() => openInTutor(sec, 'example')}
+                  >
+                    Give an example
+                  </button>
+                </div>
               </article>
             ))}
           </div>
