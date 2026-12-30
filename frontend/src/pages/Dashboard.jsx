@@ -11,6 +11,7 @@ const studyTools = [
   { title: 'Quiz Generator', description: 'Practice with questions from your books.', path: '/quiz-generator', icon: '?' },
   { title: 'Flashcards', description: 'Review important ideas with quick cards.', path: '/flashcards', icon: '▣' },
   { title: 'Mind Maps', description: 'Explore interactive concept maps with explanations.', path: '/mind-maps', icon: '◈' },
+  { title: 'Exam Revision', description: 'Key points, likely exam questions, and a timed test.', path: '/exam-revision', icon: '⏱' },
   { title: 'Progress', description: 'Track quiz scores and revise weak topics.', path: '/progress', icon: '↗' },
   { title: 'Preferences', description: 'Choose your AI response language and theme.', path: '/settings', icon: '⚙' },
 ];

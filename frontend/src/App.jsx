@@ -9,6 +9,7 @@ import Summarizer from './pages/Summarizer';
 import QuizGenerator from './pages/QuizGenerator';
 import Flashcards from './pages/Flashcards';
 import MindMaps from './pages/MindMaps';
+import ExamRevision from './pages/ExamRevision';
 import Progress from './pages/Progress';
 import SavedMaterials from './pages/SavedMaterials';
 import StudentProfile from './pages/StudentProfile';
@@ -24,6 +25,7 @@ const pageTitles = {
   '/quiz-generator': 'Quiz Generator',
   '/flashcards': 'Flashcards',
   '/mind-maps': 'Mind Maps',
+  '/exam-revision': 'Exam Revision',
   '/progress': 'Progress & Weak Topics',
   '/saved-materials': 'Saved Materials',
   '/profile': 'Student Profile',
@@ -89,6 +91,7 @@ function AppShell() {
             <Route path="/quiz-generator" element={<QuizGenerator />} />
             <Route path="/flashcards" element={<Flashcards />} />
             <Route path="/mind-maps" element={<MindMaps />} />
+            <Route path="/exam-revision" element={<ExamRevision />} />
             <Route path="/progress" element={<Progress />} />
             <Route path="/saved-materials" element={<SavedMaterials />} />
             <Route path="/profile" element={<StudentProfile />} />

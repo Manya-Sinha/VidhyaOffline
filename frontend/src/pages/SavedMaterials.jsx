@@ -8,6 +8,7 @@ const KIND_LABELS = {
   quiz: 'Quiz',
   flashcards: 'Flashcards',
   mindmap: 'Mind Map',
+  exam: 'Exam Prep',
   tutor: 'AI Tutor',
 };
 
@@ -17,6 +18,7 @@ const FILTERS = [
   { key: 'quiz', label: 'Quizzes' },
   { key: 'flashcards', label: 'Flashcards' },
   { key: 'mindmap', label: 'Mind Maps' },
+  { key: 'exam', label: 'Exam Prep' },
   { key: 'tutor', label: 'AI Tutor' },
 ];
 
@@ -130,7 +132,7 @@ function SavedMaterials() {
                 >
                   Open
                 </button>
-                {item.kind === 'quiz' ? (
+                {(item.kind === 'quiz' || item.kind === 'exam') ? (
                   <>
                     <button
                       type="button"

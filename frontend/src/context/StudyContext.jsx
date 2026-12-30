@@ -35,6 +35,7 @@ function createDefaultToolState(defaultCount = 5) {
   return {
     selectedFilename: '',
     count: defaultCount,
+    durationMinutes: 10,
     topic: '',
     summaryType: 'chapter',
     viewMode: 'form',
@@ -43,6 +44,22 @@ function createDefaultToolState(defaultCount = 5) {
     generatedFrom: '',
     error: '',
     updatedAt: null,
+  };
+}
+
+function createDefaultExamUi(durationMinutes = 10) {
+  const mins = Math.min(45, Math.max(2, Number(durationMinutes) || 10));
+  return {
+    quizId: makeQuizId(),
+    activeTab: 'key_points',
+    revealedAnswers: {},
+    answers: {},
+    submitted: false,
+    score: null,
+    timedOut: false,
+    timerStatus: 'idle',
+    remainingSeconds: mins * 60,
+    error: '',
   };
 }
 
@@ -87,6 +104,14 @@ function createInitialPersistedData() {
           ? (saved.tools?.mindmap?.viewMode || 'result')
           : 'form',
       },
+      exam: {
+        ...createDefaultToolState(5),
+        ...(saved.tools?.exam || {}),
+        durationMinutes: Number(saved.tools?.exam?.durationMinutes) || 10,
+        viewMode: saved.tools?.exam?.result
+          ? (saved.tools?.exam?.viewMode || 'result')
+          : 'form',
+      },
     },
     quizUi: {
       quizId: saved.quizUi?.quizId || '',
@@ -99,6 +124,12 @@ function createInitialPersistedData() {
     flashcardUi: {
       index: Number.isInteger(saved.flashcardUi?.index) ? saved.flashcardUi.index : 0,
       showAnswer: Boolean(saved.flashcardUi?.showAnswer),
+    },
+    examUi: {
+      ...createDefaultExamUi(saved.tools?.exam?.durationMinutes || 10),
+      ...(saved.examUi || {}),
+      timerStatus: saved.examUi?.timerStatus === 'running' ? 'paused' : (saved.examUi?.timerStatus || 'idle'),
+      error: '',
     },
     tutor: {
       mode: saved.tutor?.mode === 'textbook' ? 'textbook' : 'general',
@@ -147,11 +178,13 @@ export function StudyProvider({ children }) {
     quiz: false,
     flashcards: false,
     mindmap: false,
+    exam: false,
   });
 
   const [quizUi, setQuizUi] = useState(initialRef.current.quizUi);
   const [quizAttempts, setQuizAttempts] = useState(initialRef.current.quizAttempts);
   const [flashcardUi, setFlashcardUi] = useState(initialRef.current.flashcardUi);
+  const [examUi, setExamUi] = useState(initialRef.current.examUi);
 
   const [tutor, setTutor] = useState(initialRef.current.tutor);
   const [isSendingTutor, setIsSendingTutor] = useState(false);
@@ -195,11 +228,12 @@ export function StudyProvider({ children }) {
         quizUi,
         quizAttempts,
         flashcardUi,
+        examUi,
         tutor,
       });
     }, 200);
     return () => clearTimeout(timer);
-  }, [profile, tools, quizUi, quizAttempts, flashcardUi, tutor]);
+  }, [profile, tools, quizUi, quizAttempts, flashcardUi, examUi, tutor]);
 
   const syncKeyToBackend = useCallback((key, data, updatedAt) => {
     savePersistedState(key, data, updatedAt).catch(() => {
@@ -212,7 +246,7 @@ export function StudyProvider({ children }) {
     setTools((prev) => {
       let changed = false;
       const next = { ...prev };
-      for (const key of ['summarizer', 'quiz', 'flashcards', 'mindmap']) {
+      for (const key of ['summarizer', 'quiz', 'flashcards', 'mindmap', 'exam']) {
         const current = prev[key]?.selectedFilename || '';
         if (key === 'mindmap' && current === '__none__') continue;
         const valid = current && books.some((book) => book.filename === current);
@@ -287,7 +321,7 @@ export function StudyProvider({ children }) {
         setTools((prev) => {
           const next = { ...prev };
           let changed = false;
-          for (const key of ['summarizer', 'quiz', 'flashcards', 'mindmap']) {
+          for (const key of ['summarizer', 'quiz', 'flashcards', 'mindmap', 'exam']) {
             const remoteEntry = remoteStates[key];
             const remoteData = remoteEntry?.data;
             const remoteTs = remoteEntry?.updatedAt || '';
@@ -325,6 +359,24 @@ export function StudyProvider({ children }) {
             const remoteTs = remoteFlashEntry.updatedAt || '';
             if (!localTs || remoteTs > localTs) {
               return { ...prev, ...remoteFlashEntry.data.flashcardUi };
+            }
+            return prev;
+          });
+        }
+
+        const remoteExamEntry = remoteStates.exam;
+        if (remoteExamEntry?.data?.examUi) {
+          setExamUi((prev) => {
+            const localTs = initialRef.current.tools.exam.updatedAt || '';
+            const remoteTs = remoteExamEntry.updatedAt || '';
+            if (!localTs || remoteTs > localTs) {
+              const incoming = remoteExamEntry.data.examUi;
+              return {
+                ...prev,
+                ...incoming,
+                timerStatus: incoming.timerStatus === 'running' ? 'paused' : (incoming.timerStatus || 'idle'),
+                error: '',
+              };
             }
             return prev;
           });
@@ -398,7 +450,9 @@ export function StudyProvider({ children }) {
         ? { tool: updated, quizUi: { quizId: '', answers: {}, submitted: false, score: null } }
         : toolKey === 'flashcards'
           ? { tool: updated, flashcardUi: { index: 0, showAnswer: false } }
-          : { tool: updated },
+          : toolKey === 'exam'
+            ? { tool: updated, examUi: createDefaultExamUi(updated.durationMinutes || 10) }
+            : { tool: updated },
       updatedAt
     );
 
@@ -406,6 +460,8 @@ export function StudyProvider({ children }) {
       setQuizUi({ quizId: '', answers: {}, submitted: false, score: null, error: '' });
     } else if (toolKey === 'flashcards') {
       setFlashcardUi({ index: 0, showAnswer: false });
+    } else if (toolKey === 'exam') {
+      setExamUi(createDefaultExamUi(updated.durationMinutes || 10));
     }
   }, [syncKeyToBackend]);
 
@@ -452,7 +508,15 @@ export function StudyProvider({ children }) {
           : [];
         parsedResult = await generateStudyEndpoint(
           endpoint,
-          { filename, count, topic, summaryType, excludeQuestions, profile },
+          {
+            filename,
+            count,
+            durationMinutes: currentTool?.durationMinutes || 10,
+            topic,
+            summaryType,
+            excludeQuestions,
+            profile,
+          },
           activity,
           activityKind
         );
@@ -508,6 +572,10 @@ export function StudyProvider({ children }) {
         setFlashcardUi(freshFlashUi);
         syncKeyToBackend('flashcards', { tool: updatedTool, flashcardUi: freshFlashUi }, updatedAt);
         refreshSrsStats();
+      } else if (toolKey === 'exam') {
+        const freshExamUi = createDefaultExamUi(parsedResult?.durationMinutes || currentTool?.durationMinutes || 10);
+        setExamUi(freshExamUi);
+        syncKeyToBackend('exam', { tool: updatedTool, examUi: freshExamUi }, updatedAt);
       } else {
         syncKeyToBackend(toolKey, { tool: updatedTool }, updatedAt);
       }
@@ -641,6 +709,76 @@ export function StudyProvider({ children }) {
       const next = typeof updater === 'function' ? updater(prev) : { ...prev, ...updater };
       const updatedAt = toolsRef.current.flashcards?.updatedAt || new Date().toISOString();
       syncKeyToBackend('flashcards', { tool: toolsRef.current.flashcards, flashcardUi: next }, updatedAt);
+      return next;
+    });
+  }, [syncKeyToBackend]);
+
+  const updateExamUi = useCallback((updater, { sync = true } = {}) => {
+    setExamUi((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : { ...prev, ...updater };
+      if (sync) {
+        const updatedAt = toolsRef.current.exam?.updatedAt || new Date().toISOString();
+        syncKeyToBackend('exam', { tool: toolsRef.current.exam, examUi: next }, updatedAt);
+      }
+      return next;
+    });
+  }, [syncKeyToBackend]);
+
+  const submitExamTest = useCallback(async ({ timedOut = false } = {}) => {
+    const questions = toolsRef.current.exam?.result?.timed_test || [];
+    if (!questions.length) return;
+    setExamUi((prev) => {
+      if (prev.submitted) return prev;
+      if (!timedOut && questions.some((_, index) => prev.answers[index] === undefined)) {
+        return { ...prev, error: 'Answer all questions before submitting, or wait for the timer to finish.' };
+      }
+      const score = questions.reduce(
+        (total, question, index) => total + (prev.answers[index] === question.answer ? 1 : 0),
+        0
+      );
+      const updatedAt = new Date().toISOString();
+      const nextExamUi = {
+        ...prev,
+        submitted: true,
+        score,
+        timedOut,
+        timerStatus: 'submitted',
+        error: '',
+      };
+      syncKeyToBackend('exam', { tool: toolsRef.current.exam, examUi: nextExamUi }, updatedAt);
+
+      const baseTopic = toolsRef.current.exam.topic || toolsRef.current.exam.result?.topic || '';
+      const attemptPayload = {
+        quizId: prev.quizId || makeQuizId(),
+        filename: toolsRef.current.exam.generatedFrom || toolsRef.current.exam.selectedFilename || 'Unknown book',
+        topic: baseTopic ? `${baseTopic} (Exam)` : 'Exam Timed Test',
+        score,
+        total: questions.length,
+        answers: Object.fromEntries(
+          Object.entries(prev.answers).map(([k, v]) => [String(k), v])
+        ),
+        questions,
+        createdAt: updatedAt,
+      };
+      saveQuizAttempt(attemptPayload)
+        .then((saved) => setQuizAttempts((existing) => mergeAttempts(existing, [saved])))
+        .catch(() => setQuizAttempts((existing) => mergeAttempts(existing, [{ ...attemptPayload, id: Date.now() }])));
+
+      return nextExamUi;
+    });
+  }, [syncKeyToBackend]);
+
+  const retryExamTest = useCallback(() => {
+    const mins = toolsRef.current.exam?.result?.durationMinutes || toolsRef.current.exam?.durationMinutes || 10;
+    const updatedAt = new Date().toISOString();
+    setExamUi((prev) => {
+      const next = {
+        ...createDefaultExamUi(mins),
+        activeTab: prev.activeTab || 'timed_test',
+        revealedAnswers: prev.revealedAnswers || {},
+        timerStatus: 'running',
+      };
+      syncKeyToBackend('exam', { tool: toolsRef.current.exam, examUi: next }, updatedAt);
       return next;
     });
   }, [syncKeyToBackend]);
@@ -872,6 +1010,7 @@ export function StudyProvider({ children }) {
       quiz: 'quiz',
       flashcards: 'flashcards',
       mindmap: 'mindmap',
+      exam: 'exam',
     };
     const toolKey = toolMap[material.kind];
     if (!toolKey) return '/dashboard';
@@ -904,6 +1043,10 @@ export function StudyProvider({ children }) {
       const freshFlashUi = { index: 0, showAnswer: false };
       setFlashcardUi(freshFlashUi);
       syncKeyToBackend('flashcards', { tool: updatedTool, flashcardUi: freshFlashUi }, updatedAt);
+    } else if (toolKey === 'exam') {
+      const freshExamUi = createDefaultExamUi(material.data?.durationMinutes || 10);
+      setExamUi(freshExamUi);
+      syncKeyToBackend('exam', { tool: updatedTool, examUi: freshExamUi }, updatedAt);
     } else {
       syncKeyToBackend(toolKey, { tool: updatedTool }, updatedAt);
     }
@@ -911,6 +1054,7 @@ export function StudyProvider({ children }) {
     if (toolKey === 'summarizer') return '/summarizer';
     if (toolKey === 'quiz') return '/quiz-generator';
     if (toolKey === 'mindmap') return '/mind-maps';
+    if (toolKey === 'exam') return '/exam-revision';
     return '/flashcards';
   }, [syncKeyToBackend]);
 
@@ -954,10 +1098,12 @@ export function StudyProvider({ children }) {
       quiz: { ...createDefaultToolState(5), selectedFilename: firstFilename },
       flashcards: { ...createDefaultToolState(5), selectedFilename: firstFilename },
       mindmap: { ...createDefaultToolState(5), selectedFilename: firstFilename },
+      exam: { ...createDefaultToolState(5), selectedFilename: firstFilename },
     });
     setQuizUi({ quizId: '', answers: {}, submitted: false, score: null, error: '' });
     setQuizAttempts([]);
     setFlashcardUi({ index: 0, showAnswer: false });
+    setExamUi(createDefaultExamUi(10));
     setSrsStats({
       totalCards: 0,
       dueCount: 0,
@@ -998,6 +1144,10 @@ export function StudyProvider({ children }) {
     openQuizAttempt,
     flashcardUi,
     updateFlashcardUi,
+    examUi,
+    updateExamUi,
+    submitExamTest,
+    retryExamTest,
     tutor,
     isSendingTutor,
     tutorError,
@@ -1036,6 +1186,10 @@ export function StudyProvider({ children }) {
     openQuizAttempt,
     flashcardUi,
     updateFlashcardUi,
+    examUi,
+    updateExamUi,
+    submitExamTest,
+    retryExamTest,
     tutor,
     isSendingTutor,
     tutorError,

@@ -7,6 +7,7 @@ const TOOL_KIND_MAP = {
   summarizer: 'summary',
   quiz: 'quiz',
   flashcards: 'flashcards',
+  exam: 'exam',
 };
 
 function StudyGenerator({
@@ -73,7 +74,9 @@ function StudyGenerator({
       ? 'Practice Quiz'
       : toolKey === 'flashcards'
         ? 'Flashcard Deck'
-        : 'Study Summary';
+        : toolKey === 'exam'
+          ? 'Exam Revision Pack'
+          : 'Study Summary';
     if (topic?.trim()) return `${base}: ${topic.trim()}`;
     if (generatedFrom) return `${base} — ${generatedFrom.replace(/\.pdf$/i, '')}`;
     return base;
@@ -191,7 +194,7 @@ function StudyGenerator({
               >
                 {isSaving ? 'Saving…' : 'Save'}
               </button>
-              {toolKey === 'quiz' ? (
+              {(toolKey === 'quiz' || toolKey === 'exam') ? (
                 <>
                   <button
                     className="button button-secondary refresh-button"
@@ -258,7 +261,7 @@ function StudyGenerator({
                   type="button"
                   onClick={() => setToolField(toolKey, 'viewMode', 'result')}
                 >
-                  View saved {toolKey === 'quiz' ? 'quiz' : toolKey === 'flashcards' ? 'deck' : 'summary'} →
+                  View saved {toolKey === 'quiz' ? 'quiz' : toolKey === 'flashcards' ? 'deck' : toolKey === 'exam' ? 'exam pack' : 'summary'} →
                 </button>
               )}
             </div>
@@ -329,7 +332,7 @@ function StudyGenerator({
                 {isGenerating
                   ? 'Working…'
                   : result
-                    ? `Generate new ${toolKey === 'quiz' ? 'quiz' : toolKey === 'flashcards' ? 'deck' : 'summary'}`
+                    ? `Generate new ${toolKey === 'quiz' ? 'quiz' : toolKey === 'flashcards' ? 'deck' : toolKey === 'exam' ? 'exam pack' : 'summary'}`
                     : actionLabel}
               </button>
               {result && !isGenerating && (

@@ -9,6 +9,7 @@ const navItems = [
   { name: 'Quiz Generator', path: '/quiz-generator', icon: 'Q' },
   { name: 'Flashcards', path: '/flashcards', icon: 'F' },
   { name: 'Mind Maps', path: '/mind-maps', icon: '◈' },
+  { name: 'Exam Revision', path: '/exam-revision', icon: '⏱' },
   { name: 'Progress', path: '/progress', icon: '↗' },
   { name: 'Saved Materials', path: '/saved-materials', icon: '★' },
   { name: 'Student Profile', path: '/profile', icon: 'P' },

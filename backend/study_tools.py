@@ -56,6 +56,14 @@ class MindMapNodeExplainRequest(BaseModel):
     profile: StudentProfile | None = None
 
 
+class ExamRevisionRequest(BaseModel):
+    filename: str
+    topic: str = ""
+    count: int = Field(default=5, ge=3, le=10)
+    durationMinutes: int = Field(default=10, ge=2, le=45)
+    profile: StudentProfile | None = None
+
+
 def _is_front_matter(text: str) -> bool:
     lower = text.lower()
     hits = sum(1 for marker in _FRONT_MATTER_MARKERS if marker in lower)
@@ -1233,4 +1241,269 @@ async def explain_mindmap_node(req: MindMapNodeExplainRequest):
         "example": example,
         "page": page_num,
         "source_reference": f"{filename_clean}, Page {page_num}" if filename_clean and page_num else "",
+    }
+
+
+@router.post("/api/study/exam-revision")
+async def generate_exam_revision(req: ExamRevisionRequest):
+    prof = req.profile or StudentProfile()
+    language = (prof.language or "English").strip() or "English"
+    topic_clean = (req.topic or "").strip()
+
+    try:
+        chunks = _select_study_chunks(
+            req.filename,
+            topic=topic_clean,
+            max_chunks=max(9, req.count + 3),
+            max_chars=6600,
+            randomize_sampling=not bool(topic_clean),
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    if not chunks:
+        raise HTTPException(status_code=422, detail="No readable textbook content found for exam revision.")
+
+    context_text = _format_context(chunks)
+
+    # Pass 1: Exam Key Points + Likely Subjective Questions (short/long answer with marks & model answers).
+    pack_system = "\n".join(
+        [
+            "You are an experienced school board teacher preparing a focused Exam Revision Pack.",
+            _grade_guidance(prof.grade),
+            f"CRITICAL LANGUAGE RULE: Write ALL key points, exam questions, and model answers strictly in natural, clear {language}.",
+            "STRICT RULES:",
+            "- Use ONLY facts and concepts from the provided TEXTBOOK EXCERPTS.",
+            "- For every key_point and likely_question, provide the exact integer page_number from [Page N].",
+            "- Create 5-6 high-yield key_points for last-minute revision.",
+            "- Create 4-5 likely_questions that teachers commonly ask in school exams (mix of 2-mark Short Answer, 3-mark Conceptual, and 5-mark Long Answer) with crisp, full-mark model_answer text.",
+            "- Return ONLY valid JSON matching the schema.",
+        ]
+    )
+    pack_schema = {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string"},
+            "key_points": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "point": {"type": "string"},
+                        "page_number": {"type": "integer"},
+                    },
+                    "required": ["point", "page_number"],
+                    "additionalProperties": False,
+                },
+            },
+            "likely_questions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "question": {"type": "string"},
+                        "marks": {"type": "integer"},
+                        "question_type": {"type": "string"},
+                        "model_answer": {"type": "string"},
+                        "page_number": {"type": "integer"},
+                    },
+                    "required": ["question", "marks", "question_type", "model_answer", "page_number"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["title", "key_points", "likely_questions"],
+        "additionalProperties": False,
+    }
+
+    pack_title = topic_clean or req.filename
+    key_points: list[dict[str, Any]] = []
+    likely_questions: list[dict[str, Any]] = []
+
+    for attempt in range(2):
+        retry_hint = " CRITICAL: Return valid JSON matching every schema key." if attempt > 0 else ""
+        pack_prompt = (
+            f"Create an Exam Revision Pack for '{req.filename}'"
+            + (f" focusing on '{topic_clean}'" if topic_clean else "")
+            + f". {_grade_short_reminder(prof.grade)}{retry_hint}\n"
+            + 'Schema: {"title":"...","key_points":[{"point":"...","page_number":1}],"likely_questions":[{"question":"...","marks":2,"question_type":"Short Answer|Long Answer|Application","model_answer":"...","page_number":1}]}.\n\n'
+            + context_text
+        )
+        try:
+            raw_pack = await call_ollama_chat(
+                [{"role": "system", "content": pack_system}, {"role": "user", "content": pack_prompt}],
+                model=prof.model,
+                response_format=pack_schema,
+                num_predict=1300,
+                temperature=0.25 if attempt == 0 else 0.4,
+                repeat_penalty=1.12,
+                num_ctx=4096,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Local AI service error: {exc}") from exc
+
+        parsed = _parse_json_dict(raw_pack)
+        if not parsed:
+            continue
+
+        pack_title = re.sub(r"\s+", " ", str(parsed.get("title", ""))).strip() or pack_title
+        key_points = []
+        seen_kp: set[str] = set()
+        for item in parsed.get("key_points") or []:
+            if not isinstance(item, dict):
+                continue
+            pt = re.sub(r"\s+", " ", str(item.get("point", ""))).strip()
+            if not pt or pt.lower() in seen_kp:
+                continue
+            seen_kp.add(pt.lower())
+            pg = _match_best_page(pt, chunks, item.get("page_number"))
+            key_points.append(
+                {
+                    "point": pt,
+                    "page": pg,
+                    "source_reference": f"{req.filename}, Page {pg}",
+                }
+            )
+
+        likely_questions = []
+        seen_lq: set[str] = set()
+        for item in parsed.get("likely_questions") or []:
+            if not isinstance(item, dict):
+                continue
+            q_txt = re.sub(r"\s+", " ", str(item.get("question", ""))).strip()
+            ans_txt = re.sub(r"\s+", " ", str(item.get("model_answer", ""))).strip()
+            if not q_txt or not ans_txt or q_txt.lower() in seen_lq:
+                continue
+            seen_lq.add(q_txt.lower())
+            raw_marks = item.get("marks")
+            marks = int(raw_marks) if isinstance(raw_marks, (int, float)) and 1 <= int(raw_marks) <= 10 else 2
+            q_type = re.sub(r"\s+", " ", str(item.get("question_type") or "Short Answer")).strip()
+            pg = _match_best_page(f"{q_txt} {ans_txt}", chunks, item.get("page_number"))
+            likely_questions.append(
+                {
+                    "question": q_txt,
+                    "marks": marks,
+                    "question_type": q_type,
+                    "model_answer": ans_txt,
+                    "page": pg,
+                    "source_reference": f"{req.filename}, Page {pg}",
+                }
+            )
+
+        if key_points and likely_questions:
+            break
+
+    # Pass 2: Timed MCQ Test reusing strict MCQ validation/dedup helpers.
+    mcq_system = "\n".join(
+        [
+            "You are an experienced school exam setter creating a timed multiple-choice revision test.",
+            _grade_guidance(prof.grade),
+            f"Write all questions, options, and explanations in {language}.",
+            "- Base every MCQ strictly on the TEXTBOOK EXCERPTS.",
+            "- Ask clear exam-worthy Wh-/How/What/Why questions (no True/False or Yes/No).",
+            "- Provide 1 correct_answer, 3 distinct plausible wrong_options, a concise explanation, and integer page_number.",
+            "- Return ONLY valid JSON.",
+        ]
+    )
+    timed_test: list[dict[str, Any]] = []
+    seen_mcq_tokens: list[set[str]] = []
+    for attempt in range(3):
+        needed = req.count - len(timed_test)
+        if needed <= 0:
+            break
+        ask_cnt = min(needed + 2, 10)
+        mcq_schema = {
+            "type": "object",
+            "properties": {
+                "questions": {
+                    "type": "array",
+                    "minItems": ask_cnt,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "question": {"type": "string"},
+                            "correct_answer": {"type": "string"},
+                            "wrong_options": {
+                                "type": "array",
+                                "minItems": 3,
+                                "maxItems": 3,
+                                "items": {"type": "string"},
+                            },
+                            "explanation": {"type": "string"},
+                            "page_number": {"type": "integer"},
+                        },
+                        "required": ["question", "correct_answer", "wrong_options", "explanation", "page_number"],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "required": ["questions"],
+            "additionalProperties": False,
+        }
+        avoid = "\n".join(f"- {q['question']}" for q in timed_test)
+        avoid_block = f"\nDo NOT repeat:\n{avoid}\n" if avoid else ""
+        mcq_prompt = (
+            f"Create {ask_cnt} distinct timed-test MCQs from '{req.filename}'"
+            + (f" on '{topic_clean}'" if topic_clean else "")
+            + f". {_grade_short_reminder(prof.grade)}{avoid_block}\n"
+            + 'Return JSON: {"questions":[{"question":"...","correct_answer":"...","wrong_options":["...","...","..."],"explanation":"...","page_number":1}]}.\n\n'
+            + context_text
+        )
+        try:
+            raw_mcq = await call_ollama_chat(
+                [{"role": "system", "content": mcq_system}, {"role": "user", "content": mcq_prompt}],
+                model=prof.model,
+                response_format=mcq_schema if attempt < 2 else None,
+                num_predict=min(1600, 320 + ask_cnt * 240),
+                temperature=0.25 if attempt == 0 else 0.45,
+                repeat_penalty=1.12,
+                num_ctx=4096,
+            )
+        except Exception as exc:
+            if not timed_test:
+                raise HTTPException(status_code=503, detail=f"Local AI service error: {exc}") from exc
+            break
+
+        batch = _parse_quiz_candidates(
+            raw_mcq,
+            req.filename,
+            chunks,
+            seen_mcq_tokens,
+            [],
+            max_needed=needed,
+            existing_count=len(timed_test),
+            check_grounding=(attempt < 2 and language.lower() == "english"),
+        )
+        timed_test.extend(batch)
+
+    if not key_points and not likely_questions and not timed_test:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not generate a complete exam revision pack from this section. Try specifying a chapter or topic.",
+        )
+
+    pages_used = sorted(
+        {
+            *(k["page"] for k in key_points),
+            *(q["page"] for q in likely_questions),
+            *(m["page"] for m in timed_test),
+            *(int(c["page_number"]) for c in chunks[:2]),
+        }
+    )
+    return {
+        "title": pack_title,
+        "topic": topic_clean,
+        "durationMinutes": req.durationMinutes,
+        "key_points": key_points,
+        "likely_questions": likely_questions,
+        "timed_test": timed_test,
+        "pages": pages_used,
+        "source_reference": f"{req.filename} (Pages {', '.join(map(str, pages_used))})",
+        "notice": (
+            f"Generated exam revision pack ({len(key_points)} key points, {len(likely_questions)} likely questions, "
+            f"{len(timed_test)} timed MCQs · {req.durationMinutes} min) from pages {', '.join(map(str, pages_used))}."
+        ),
+        "sources": [{"filename": req.filename, "pages": pages_used}],
     }

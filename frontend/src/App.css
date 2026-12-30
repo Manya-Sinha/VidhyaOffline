@@ -2253,3 +2253,67 @@ textarea:focus-visible {
   opacity: 0.55;
   cursor: not-allowed;
 }
+
+.exam-workspace {
+  display: grid;
+  gap: 16px;
+}
+
+.exam-tablist {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.exam-question-card {
+  display: grid;
+  gap: 10px;
+  padding: 15px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-soft);
+}
+
+.exam-timer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 16px;
+  margin-bottom: 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-soft);
+}
+
+.exam-timer-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.exam-clock {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--brand-dark);
+  font-size: 14px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.exam-clock.is-urgent {
+  border-color: #f87171;
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+[data-theme='dark'] .exam-clock.is-urgent {
+  background: #7f1d1d;
+  color: #fecaca;
+}

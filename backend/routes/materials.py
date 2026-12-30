@@ -14,7 +14,7 @@ from ..db import SavedMaterial, get_session, utc_now_iso
 
 router = APIRouter()
 
-ALLOWED_KINDS = {"summary", "quiz", "flashcards", "tutor", "mindmap"}
+ALLOWED_KINDS = {"summary", "quiz", "flashcards", "tutor", "mindmap", "exam"}
 
 
 class SaveMaterialRequest(BaseModel):
@@ -246,6 +246,50 @@ def _render_mindmap_html(data: Any) -> str:
     return "".join(parts)
 
 
+def _render_exam_html(data: Any, include_answers: bool) -> str:
+    if not isinstance(data, dict):
+        return "<p>No exam revision content.</p>"
+
+    parts: list[str] = []
+    key_points = data.get("key_points") or []
+    if key_points:
+        parts.append("<h2>High-Yield Key Points</h2><ul>")
+        for kp in key_points:
+            if not isinstance(kp, dict):
+                continue
+            page = f" <span class='badge'>(Page {_esc(kp.get('page'))})</span>" if kp.get("page") else ""
+            parts.append(f"<li>{_esc(kp.get('point', ''))}{page}</li>")
+        parts.append("</ul>")
+
+    likely = data.get("likely_questions") or []
+    if likely:
+        parts.append("<h2>Likely Exam Questions</h2>")
+        for idx, q in enumerate(likely, start=1):
+            if not isinstance(q, dict):
+                continue
+            marks = q.get("marks")
+            marks_tag = f" [{_esc(marks)} Marks]" if marks else ""
+            qtype = f" ({_esc(q.get('question_type'))})" if q.get("question_type") else ""
+            page = f" <span class='badge'>(Page {_esc(q.get('page'))})</span>" if q.get("page") else ""
+            parts.append(
+                "<div class='card'>"
+                f"<p class='q-title'>{idx}. {_esc(q.get('question', ''))}{marks_tag}{qtype}{page}</p>"
+            )
+            if include_answers and q.get("model_answer"):
+                parts.append(f"<p class='answer-box'><strong>Model Answer:</strong> {_esc(q['model_answer'])}</p>")
+            parts.append("</div>")
+
+    timed_test = data.get("timed_test") or []
+    if timed_test:
+        dur = data.get("durationMinutes", 10)
+        parts.append(f"<h2>Timed Practice Test ({_esc(dur)} minutes)</h2>")
+        parts.append(_render_quiz_html({"questions": timed_test}, include_answers))
+
+    if data.get("source_reference"):
+        parts.append(f"<p class='meta-note'><strong>Source:</strong> {_esc(data['source_reference'])}</p>")
+    return "".join(parts)
+
+
 def build_material_pdf(req: ExportPdfRequest) -> bytes:
     kind = req.kind if req.kind in ALLOWED_KINDS else "summary"
     kind_labels = {
@@ -254,6 +298,7 @@ def build_material_pdf(req: ExportPdfRequest) -> bytes:
         "flashcards": "Flashcards",
         "tutor": "AI Tutor Conversation",
         "mindmap": "Study Mind Map",
+        "exam": "Exam Revision Pack" + (" (With Answers)" if req.includeAnswers else " (Practice Sheet)"),
     }
 
     if kind == "summary":
@@ -264,6 +309,8 @@ def build_material_pdf(req: ExportPdfRequest) -> bytes:
         body_html = _render_flashcards_html(req.data)
     elif kind == "mindmap":
         body_html = _render_mindmap_html(req.data)
+    elif kind == "exam":
+        body_html = _render_exam_html(req.data, req.includeAnswers)
     else:
         body_html = _render_tutor_html(req.data)
 
