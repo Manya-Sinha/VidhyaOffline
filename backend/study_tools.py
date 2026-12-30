@@ -70,11 +70,31 @@ def _is_front_matter(text: str) -> bool:
     return hits >= 2 or (len(text) < 120 and ("contents" in lower or "syllabus" in lower))
 
 
+def _is_digit_table_chunk(text: str) -> bool:
+    """Detect dense standalone digit/table-grid chunks that inflate tokens without prose context."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 6:
+        return False
+    short_or_num = sum(
+        1
+        for ln in lines
+        if len(ln) <= 4 or all(ch.isdigit() or ch in ",.-+*/=<>| " for ch in ln)
+    )
+    return (short_or_num / len(lines)) >= 0.55
+
+
+def _study_error_detail(exc: Exception) -> str:
+    msg = str(exc).strip()
+    if msg:
+        return f"Local AI service error: {msg}"
+    return f"Local AI service error ({type(exc).__name__}): local model request timed out or failed."
+
+
 def _select_study_chunks(
     filename: str,
     topic: str = "",
-    max_chunks: int = 8,
-    max_chars: int = 6800,
+    max_chunks: int = 6,
+    max_chars: int = 3400,
     randomize_sampling: bool = False,
 ) -> list[dict[str, Any]]:
     filename_clean = (filename or "").strip()
@@ -82,11 +102,20 @@ def _select_study_chunks(
         raise ValueError("Please select an uploaded textbook PDF.")
     topic_clean = (topic or "").strip()
     if topic_clean:
-        chunks = retrieve_relevant_chunks(topic_clean, filename=filename_clean, top_k=max_chunks)
+        raw_chunks = retrieve_relevant_chunks(topic_clean, filename=filename_clean, top_k=max(max_chunks, 8))
+        prose_chunks = [c for c in raw_chunks if not _is_digit_table_chunk(c["text"])]
+        if len(prose_chunks) >= max(2, max_chunks // 2):
+            chunks = prose_chunks[:max_chunks]
+        else:
+            seen_ids = {id(c) for c in prose_chunks}
+            chunks = [*prose_chunks, *(c for c in raw_chunks if id(c) not in seen_ids)][:max_chunks]
     else:
         all_chunks = get_book_chunks(filename_clean)
         content_chunks = [c for c in all_chunks if not _is_front_matter(c["text"])]
         pool = content_chunks if len(content_chunks) >= 2 else all_chunks
+        prose_pool = [c for c in pool if not _is_digit_table_chunk(c["text"])]
+        if len(prose_pool) >= max(2, min(max_chunks, len(pool) // 2)):
+            pool = prose_pool
         if len(pool) <= max_chunks:
             chunks = list(pool)
         elif randomize_sampling:
@@ -196,13 +225,37 @@ def _extract_json_list_or_field(raw: str, field_name: str) -> list[Any] | None:
         return None
 
 
+_META_NON_ANSWER_MARKERS = (
+    "not answered in the text",
+    "not mentioned in the text",
+    "not provided in the text",
+    "not given in the text",
+    "cannot be determined",
+    "does not specify",
+    "does not mention",
+    "not stated in the text",
+)
+
+
+def _has_meta_non_answer(text: str) -> bool:
+    lower = text.lower()
+    return any(marker in lower for marker in _META_NON_ANSWER_MARKERS)
+
+
 def _is_bad_flashcard_text(front: str, back: str) -> bool:
     if len(front) < 8 or len(back) < 6:
         return True
     combined = f"{front} {back}".lower()
     if "_____" in combined or "complete the sentence" in combined or "fill in the blank" in combined:
         return True
+    if _has_meta_non_answer(combined):
+        return True
     if front.endswith((",", ";", ":")):
+        return True
+    if front.rstrip("?.! ").lower() == back.rstrip("?.! ").lower():
+        return True
+    nums = [n.replace(",", "") for n in re.findall(r"\d[\d,]*", back)]
+    if len(nums) >= 2 and len(set(nums)) == 1 and "equal" in back.lower() and len(back.split()) <= 8:
         return True
     return False
 
@@ -276,8 +329,8 @@ async def generate_flashcards(req: StudyGenerateRequest):
         chunks = _select_study_chunks(
             req.filename,
             topic=req.topic,
-            max_chunks=min(8, max(5, req.count)),
-            max_chars=6000,
+            max_chunks=min(5, max(4, req.count)),
+            max_chars=2400,
             randomize_sampling=not bool(req.topic.strip()),
         )
     except FileNotFoundError as exc:
@@ -295,9 +348,10 @@ async def generate_flashcards(req: StudyGenerateRequest):
             _grade_guidance(prof.grade),
             f"Write all flashcards in {language}.",
             "STRICT QUALITY RULES:",
-            "- Use ONLY facts, definitions, concepts, and relationships explained in the textbook (never copy unanswered textbook exercises).",
+            "- Use ONLY facts, concepts, definitions, or solved examples that HAVE a definite answer in the textbook (NEVER copy unanswered classroom discussion/homework prompts or write 'not answered in the text').",
             "- 'front' must be a clear, specific question or concept prompt (never fill-in-the-blank '_____').",
-            "- 'back' must be a complete, educational explanatory answer (2-3 clear sentences giving the definition/fact plus why it matters or a brief example from the text).",
+            "- 'back' must be a complete, concise 1-2 sentence answer stating the actual fact/value/explanation from the text (no trivial equalities like '10,000 is equal to 10,000').",
+            "- Verify every number, digit, and place value carefully against the text.",
             "- Vary card_type across Definition, Concept, Fact, and Relationship.",
             "- Include the integer page_number from the [Page N] marker. Return ONLY valid JSON.",
         ]
@@ -307,33 +361,11 @@ async def generate_flashcards(req: StudyGenerateRequest):
     seen_token_sets: list[set[str]] = []
     cards: list[dict[str, Any]] = []
 
-    for attempt in range(3):
+    for attempt in range(2):
         needed = req.count - len(cards)
         if needed <= 0:
             break
-        ask_count = needed if attempt == 0 else min(needed + 2, 12)
-        schema = {
-            "type": "object",
-            "properties": {
-                "cards": {
-                    "type": "array",
-                    "minItems": ask_count,
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "front": {"type": "string"},
-                            "back": {"type": "string"},
-                            "card_type": {"type": "string"},
-                            "page_number": {"type": "integer"},
-                        },
-                        "required": ["front", "back", "card_type", "page_number"],
-                        "additionalProperties": False,
-                    },
-                }
-            },
-            "required": ["cards"],
-            "additionalProperties": False,
-        }
+        ask_count = min(needed + 1, 8)
         avoid_block = ""
         if cards:
             avoid_lines = "\n".join(f"- {c['front']}" for c in cards)
@@ -352,15 +384,15 @@ async def generate_flashcards(req: StudyGenerateRequest):
             raw = await call_ollama_chat(
                 [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
                 model=prof.model,
-                response_format=schema,
-                num_predict=min(1800, 350 + ask_count * 240),
-                temperature=0.3 if attempt == 0 else 0.5,
-                repeat_penalty=1.12,
-                num_ctx=4096,
+                response_format="json",
+                num_predict=min(1000, 180 + ask_count * 145),
+                temperature=0.2 if attempt == 0 else 0.4,
+                repeat_penalty=1.08,
+                num_ctx=3072,
             )
         except Exception as exc:
             if not cards:
-                raise HTTPException(status_code=503, detail=f"Local AI service error: {exc}") from exc
+                raise HTTPException(status_code=503, detail=_study_error_detail(exc)) from exc
             break
 
         parsed = _extract_json_list_or_field(raw, "cards") or []
@@ -496,17 +528,29 @@ def _parse_quiz_candidates(
         wrong_options = [_clean_option(opt) for opt in raw_wrong]
         if any(not opt for opt in wrong_options):
             continue
+        if _has_meta_non_answer(f"{q_text} {correct_answer} {' '.join(wrong_options)} {explanation}"):
+            continue
         if len(correct_answer) >= 10 and correct_answer.lower() in q_text.lower():
             continue
 
         all_lower = {correct_answer.lower(), *(w.lower() for w in wrong_options)}
+        norm_opts = [
+            re.sub(r"(?<=\d),(?=\d)", "", opt.lower()).rstrip(".,;: ").strip()
+            for opt in (correct_answer, *wrong_options)
+        ]
         if ("true" in all_lower and "false" in all_lower) or ("yes" in all_lower and "no" in all_lower):
             continue
         if q_text.lower().startswith(("does ", "is ", "are ", "can ", "do ")) and any(
             opt.lower().startswith(("yes", "no", "true", "false")) for opt in all_lower
         ):
             continue
-        if len(all_lower) != 4:
+        if len(set(norm_opts)) != 4:
+            continue
+        pure_nums = {o for o in norm_opts if o.replace(".", "", 1).isdigit()}
+        if any(
+            any(other != num and (other.startswith(f"{num} ") or other.endswith(f" {num}")) for other in norm_opts)
+            for num in pure_nums
+        ):
             continue
 
         if check_grounding and not _is_grounded_in_chunks(f"{q_text} {correct_answer} {explanation}", chunks, min_ratio=0.14):
@@ -553,8 +597,8 @@ async def generate_quiz(req: StudyGenerateRequest):
         chunks = _select_study_chunks(
             req.filename,
             topic=topic_clean,
-            max_chunks=max(8, req.count + 3),
-            max_chars=6500,
+            max_chunks=max(4, min(5, req.count + 1)),
+            max_chars=2500,
             randomize_sampling=not bool(topic_clean),
         )
     except FileNotFoundError as exc:
@@ -589,10 +633,11 @@ async def generate_quiz(req: StudyGenerateRequest):
             difficulty_note,
             f"Write all questions, options, and explanations in {language}.",
             "STRICT QUIZ QUALITY RULES:",
-            "- Base every question strictly on concepts explained in the TEXTBOOK CONTENT.",
+            "- Base every question strictly on facts, rules, or solved examples whose answer IS clearly given in TEXTBOOK CONTENT (NEVER ask unanswered classroom prompts or write 'not answered in the text').",
+            "- Double-check all numbers, arithmetic, and place values against the text so there is only 1 right option (never repeat the same number with/without a unit).",
             "- Ask varied, meaningful Wh-/How/What/Why questions (never True/False, Yes/No, or fill-in-the-blank).",
             "- Never give away the answer in the question wording.",
-            "- Give 1 clearly correct_answer, 3 plausible distinct wrong_options, a helpful 2-sentence educational explanation, and integer page_number.",
+            "- Give 1 clearly correct_answer, 3 distinct plausible wrong_options, a crisp 1-sentence explanation, and integer page_number.",
             "- Return ONLY valid JSON.",
         ]
     )
@@ -600,7 +645,7 @@ async def generate_quiz(req: StudyGenerateRequest):
     questions: list[dict[str, Any]] = []
     seen_token_sets: list[set[str]] = []
 
-    for attempt in range(3):
+    for attempt in range(2):
         needed = req.count - len(questions)
         if needed <= 0:
             break
@@ -612,36 +657,8 @@ async def generate_quiz(req: StudyGenerateRequest):
             avoid_block = f"\nAvoid repeating:\n{avoid_lines}\n"
 
         topic_instruction = f" specifically on '{topic_clean}'" if topic_clean else ""
-        request_count = min(needed + 2, 12)
-        schema = {
-            "type": "object",
-            "properties": {
-                "questions": {
-                    "type": "array",
-                    "minItems": request_count,
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "question": {"type": "string"},
-                            "correct_answer": {"type": "string"},
-                            "wrong_options": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                                "minItems": 3,
-                                "maxItems": 3,
-                            },
-                            "explanation": {"type": "string"},
-                            "page_number": {"type": "integer"},
-                        },
-                        "required": ["question", "correct_answer", "wrong_options", "explanation", "page_number"],
-                        "additionalProperties": False,
-                    },
-                }
-            },
-            "required": ["questions"],
-            "additionalProperties": False,
-        }
-        retry_hint = " CRITICAL: Ensure strict valid JSON matching the schema and avoid any previously rejected questions." if attempt > 0 else ""
+        request_count = min(needed + 1, 8)
+        retry_hint = " CRITICAL: Emit strict valid JSON and avoid any previously rejected questions." if attempt > 0 else ""
         user_prompt = (
             f"Create exactly {request_count} fresh MCQs from '{req.filename}'{topic_instruction}. "
             f"{_grade_short_reminder(prof.grade)}{retry_hint}{avoid_block}"
@@ -653,15 +670,15 @@ async def generate_quiz(req: StudyGenerateRequest):
             raw = await call_ollama_chat(
                 [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
                 model=prof.model,
-                response_format=schema,
-                num_predict=min(1900, 300 + request_count * 220),
-                temperature=0.45 if attempt == 0 else 0.65,
-                repeat_penalty=1.12,
-                num_ctx=4096,
+                response_format="json",
+                num_predict=min(1150, 200 + request_count * 155),
+                temperature=0.2 if attempt == 0 else 0.45,
+                repeat_penalty=1.08,
+                num_ctx=3072,
             )
         except Exception as exc:
             if not questions:
-                raise HTTPException(status_code=503, detail=f"Local AI service error: {exc}") from exc
+                raise HTTPException(status_code=503, detail=_study_error_detail(exc)) from exc
             break
 
         batch = _parse_quiz_candidates(
@@ -703,8 +720,8 @@ async def generate_summary(req: StudyGenerateRequest):
         chunks = _select_study_chunks(
             req.filename,
             topic=req.topic,
-            max_chunks=9,
-            max_chars=7400,
+            max_chunks=5,
+            max_chars=2600,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -731,58 +748,9 @@ async def generate_summary(req: StudyGenerateRequest):
             "- Cover ALL major concepts, subtopics, rules, examples, and SQL syntax/commands/formulas present in the textbook excerpts (do NOT give a tiny shallow summary).",
             "- Use ONLY information grounded in the textbook excerpts. Never invent unrelated facts.",
             "- Cite the integer page_number from the [Page N] marker on every section, key point, and definition.",
-            "- Return ONLY valid JSON matching the schema.",
+            "- Return ONLY valid JSON.",
         ]
     )
-
-    schema = {
-        "type": "object",
-        "properties": {
-            "title": {"type": "string"},
-            "overview": {"type": "string"},
-            "sections": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "heading": {"type": "string"},
-                        "explanation": {"type": "string"},
-                        "example_or_syntax": {"type": "string"},
-                        "page_number": {"type": "integer"},
-                    },
-                    "required": ["heading", "explanation", "example_or_syntax", "page_number"],
-                    "additionalProperties": False,
-                },
-            },
-            "key_points": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "point": {"type": "string"},
-                        "page_number": {"type": "integer"},
-                    },
-                    "required": ["point", "page_number"],
-                    "additionalProperties": False,
-                },
-            },
-            "definitions_and_examples": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "term": {"type": "string"},
-                        "explanation": {"type": "string"},
-                        "page_number": {"type": "integer"},
-                    },
-                    "required": ["term", "explanation", "page_number"],
-                    "additionalProperties": False,
-                },
-            },
-        },
-        "required": ["title", "overview", "sections", "key_points", "definitions_and_examples"],
-        "additionalProperties": False,
-    }
 
     title = req.topic.strip() or req.filename
     overview = ""
@@ -791,13 +759,13 @@ async def generate_summary(req: StudyGenerateRequest):
     definitions: list[dict[str, Any]] = []
 
     for attempt in range(2):
-        retry_hint = " CRITICAL: Return valid JSON matching every required schema field." if attempt > 0 else ""
+        retry_hint = " CRITICAL: Return valid JSON matching every required key." if attempt > 0 else ""
         user_prompt = (
-            f"Create detailed study notes summarizing '{req.filename}'"
+            f"Create concise study notes summarizing '{req.filename}'"
             + (f" focusing on '{req.topic}'" if req.topic.strip() else "")
             + f". {_grade_short_reminder(prof.grade)}{retry_hint}\n"
             + 'Schema: {"title":"...","overview":"...","sections":[{"heading":"...","explanation":"...","example_or_syntax":"...","page_number":1}],"key_points":[{"point":"...","page_number":1}],"definitions_and_examples":[{"term":"...","explanation":"...","page_number":1}]}.\n'
-            + "Include 4-5 rich sections (preserving exact SQL syntax, commands, or concrete examples in example_or_syntax when present in the text), 5-6 key_points, and 4-6 definitions_and_examples.\n\n"
+            + "Include 2-3 concise sections (preserving exact SQL syntax, commands, or concrete examples in example_or_syntax when present in the text), 3-4 crisp key_points, and 2-3 definitions_and_examples.\n\n"
             + context_text
         )
 
@@ -805,14 +773,14 @@ async def generate_summary(req: StudyGenerateRequest):
             raw = await call_ollama_chat(
                 [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
                 model=prof.model,
-                response_format=schema,
-                num_predict=1350,
-                temperature=0.25 if attempt == 0 else 0.4,
-                repeat_penalty=1.12,
-                num_ctx=4096,
+                response_format="json",
+                num_predict=900,
+                temperature=0.2 if attempt == 0 else 0.35,
+                repeat_penalty=1.08,
+                num_ctx=3072,
             )
         except Exception as exc:
-            raise HTTPException(status_code=503, detail=f"Local AI service error: {exc}") from exc
+            raise HTTPException(status_code=503, detail=_study_error_detail(exc)) from exc
 
         parsed = _parse_json_dict(raw)
         if not parsed:
@@ -993,8 +961,8 @@ async def generate_mindmap(req: StudyGenerateRequest):
             chunks = _select_study_chunks(
                 filename_clean,
                 topic=topic_clean,
-                max_chunks=9,
-                max_chars=7000,
+                max_chunks=5,
+                max_chars=2600,
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1017,60 +985,19 @@ async def generate_mindmap(req: StudyGenerateRequest):
             _grade_guidance(prof.grade),
             f"CRITICAL LANGUAGE RULE: Write ALL titles, node labels, and summaries strictly in clear, natural {language}.",
             "MIND MAP STRUCTURE RULES:",
-            "- Create 1 central root node, 4 concise main branches covering distinct big ideas, and 2 to 3 sub-nodes under each branch.",
+            "- Create 1 central root node, 3 to 4 concise main branches covering distinct big ideas, and 2 sub-nodes under each branch.",
             "- Keep each label short and scannable (2 to 5 words) so nodes fit neatly on an interactive diagram.",
             "- Give every node a concise 1-sentence summary adapted to the student's Class.",
             source_rule.rstrip(),
-            "- Return ONLY valid JSON matching the schema.",
+            "- Return ONLY valid JSON.",
         ]
     )
-
-    leaf_schema = {
-        "type": "object",
-        "properties": {
-            "label": {"type": "string"},
-            "summary": {"type": "string"},
-            "page_number": {"type": "integer"},
-        },
-        "required": ["label", "summary", "page_number"],
-        "additionalProperties": False,
-    }
-    branch_schema = {
-        "type": "object",
-        "properties": {
-            "label": {"type": "string"},
-            "summary": {"type": "string"},
-            "page_number": {"type": "integer"},
-            "children": {"type": "array", "items": leaf_schema},
-        },
-        "required": ["label", "summary", "page_number", "children"],
-        "additionalProperties": False,
-    }
-    schema = {
-        "type": "object",
-        "properties": {
-            "title": {"type": "string"},
-            "root": {
-                "type": "object",
-                "properties": {
-                    "label": {"type": "string"},
-                    "summary": {"type": "string"},
-                    "page_number": {"type": "integer"},
-                    "children": {"type": "array", "items": branch_schema},
-                },
-                "required": ["label", "summary", "page_number", "children"],
-                "additionalProperties": False,
-            },
-        },
-        "required": ["title", "root"],
-        "additionalProperties": False,
-    }
 
     normalized_root: dict[str, Any] | None = None
     map_title = map_subject
 
     for attempt in range(2):
-        retry_hint = " CRITICAL: Return strict valid JSON matching the exact schema with non-empty branches." if attempt > 0 else ""
+        retry_hint = " CRITICAL: Return strict valid JSON with non-empty branches." if attempt > 0 else ""
         if chunks:
             user_prompt = (
                 f"Create an interactive study mind map from '{filename_clean}'"
@@ -1090,14 +1017,14 @@ async def generate_mindmap(req: StudyGenerateRequest):
             raw = await call_ollama_chat(
                 [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
                 model=prof.model,
-                response_format=schema,
-                num_predict=1400,
-                temperature=0.3 if attempt == 0 else 0.45,
-                repeat_penalty=1.12,
-                num_ctx=4096,
+                response_format="json",
+                num_predict=900,
+                temperature=0.2 if attempt == 0 else 0.4,
+                repeat_penalty=1.08,
+                num_ctx=3072,
             )
         except Exception as exc:
-            raise HTTPException(status_code=503, detail=f"Local AI service error: {exc}") from exc
+            raise HTTPException(status_code=503, detail=_study_error_detail(exc)) from exc
 
         parsed = _parse_json_dict(raw)
         if not parsed:
@@ -1185,16 +1112,6 @@ async def explain_mindmap_node(req: MindMapNodeExplainRequest):
         ]
     )
 
-    schema = {
-        "type": "object",
-        "properties": {
-            "explanation": {"type": "string"},
-            "example": {"type": "string"},
-        },
-        "required": ["explanation", "example"],
-        "additionalProperties": False,
-    }
-
     user_parts = [
         f"Concept to explain: {node_label}",
         f"Mind map path: {path_str or node_label}",
@@ -1214,14 +1131,14 @@ async def explain_mindmap_node(req: MindMapNodeExplainRequest):
             raw = await call_ollama_chat(
                 [{"role": "system", "content": system_prompt}, {"role": "user", "content": "\n".join(user_parts)}],
                 model=prof.model,
-                response_format=schema if attempt == 0 else None,
+                response_format="json" if attempt == 0 else None,
                 num_predict=450,
-                temperature=0.3 if attempt == 0 else 0.4,
-                repeat_penalty=1.12,
-                num_ctx=4096,
+                temperature=0.2 if attempt == 0 else 0.35,
+                repeat_penalty=1.08,
+                num_ctx=3072,
             )
         except Exception as exc:
-            raise HTTPException(status_code=503, detail=f"Local AI service error: {exc}") from exc
+            raise HTTPException(status_code=503, detail=_study_error_detail(exc)) from exc
 
         parsed = _parse_json_dict(raw)
         if parsed and str(parsed.get("explanation", "")).strip():
@@ -1254,8 +1171,8 @@ async def generate_exam_revision(req: ExamRevisionRequest):
         chunks = _select_study_chunks(
             req.filename,
             topic=topic_clean,
-            max_chunks=max(9, req.count + 3),
-            max_chars=6600,
+            max_chunks=5,
+            max_chars=2500,
             randomize_sampling=not bool(topic_clean),
         )
     except FileNotFoundError as exc:
@@ -1275,55 +1192,20 @@ async def generate_exam_revision(req: ExamRevisionRequest):
             _grade_guidance(prof.grade),
             f"CRITICAL LANGUAGE RULE: Write ALL key points, exam questions, and model answers strictly in natural, clear {language}.",
             "STRICT RULES:",
-            "- Use ONLY facts and concepts from the provided TEXTBOOK EXCERPTS.",
+            "- Use ONLY facts and concepts with definite answers in TEXTBOOK EXCERPTS (no unanswered student discussion prompts).",
             "- For every key_point and likely_question, provide the exact integer page_number from [Page N].",
-            "- Create 5-6 high-yield key_points for last-minute revision.",
-            "- Create 4-5 likely_questions that teachers commonly ask in school exams (mix of 2-mark Short Answer, 3-mark Conceptual, and 5-mark Long Answer) with crisp, full-mark model_answer text.",
-            "- Return ONLY valid JSON matching the schema.",
+            "- Create 3-4 high-yield key_points for last-minute revision.",
+            "- Create 2-3 likely_questions that teachers commonly ask in school exams (Short Answer / Conceptual / Long Answer) with crisp, full-mark model_answer text.",
+            "- Return ONLY valid JSON.",
         ]
     )
-    pack_schema = {
-        "type": "object",
-        "properties": {
-            "title": {"type": "string"},
-            "key_points": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "point": {"type": "string"},
-                        "page_number": {"type": "integer"},
-                    },
-                    "required": ["point", "page_number"],
-                    "additionalProperties": False,
-                },
-            },
-            "likely_questions": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "question": {"type": "string"},
-                        "marks": {"type": "integer"},
-                        "question_type": {"type": "string"},
-                        "model_answer": {"type": "string"},
-                        "page_number": {"type": "integer"},
-                    },
-                    "required": ["question", "marks", "question_type", "model_answer", "page_number"],
-                    "additionalProperties": False,
-                },
-            },
-        },
-        "required": ["title", "key_points", "likely_questions"],
-        "additionalProperties": False,
-    }
 
     pack_title = topic_clean or req.filename
     key_points: list[dict[str, Any]] = []
     likely_questions: list[dict[str, Any]] = []
 
     for attempt in range(2):
-        retry_hint = " CRITICAL: Return valid JSON matching every schema key." if attempt > 0 else ""
+        retry_hint = " CRITICAL: Return valid JSON matching every required key." if attempt > 0 else ""
         pack_prompt = (
             f"Create an Exam Revision Pack for '{req.filename}'"
             + (f" focusing on '{topic_clean}'" if topic_clean else "")
@@ -1335,14 +1217,14 @@ async def generate_exam_revision(req: ExamRevisionRequest):
             raw_pack = await call_ollama_chat(
                 [{"role": "system", "content": pack_system}, {"role": "user", "content": pack_prompt}],
                 model=prof.model,
-                response_format=pack_schema,
-                num_predict=1300,
-                temperature=0.25 if attempt == 0 else 0.4,
-                repeat_penalty=1.12,
-                num_ctx=4096,
+                response_format="json",
+                num_predict=800,
+                temperature=0.2 if attempt == 0 else 0.35,
+                repeat_penalty=1.08,
+                num_ctx=3072,
             )
         except Exception as exc:
-            raise HTTPException(status_code=503, detail=f"Local AI service error: {exc}") from exc
+            raise HTTPException(status_code=503, detail=_study_error_detail(exc)) from exc
 
         parsed = _parse_json_dict(raw_pack)
         if not parsed:
@@ -1401,7 +1283,7 @@ async def generate_exam_revision(req: ExamRevisionRequest):
             "You are an experienced school exam setter creating a timed multiple-choice revision test.",
             _grade_guidance(prof.grade),
             f"Write all questions, options, and explanations in {language}.",
-            "- Base every MCQ strictly on the TEXTBOOK EXCERPTS.",
+            "- Base every MCQ strictly on facts/rules whose answer IS given in TEXTBOOK EXCERPTS (never ask unanswered prompts or write 'not answered in the text').",
             "- Ask clear exam-worthy Wh-/How/What/Why questions (no True/False or Yes/No).",
             "- Provide 1 correct_answer, 3 distinct plausible wrong_options, a concise explanation, and integer page_number.",
             "- Return ONLY valid JSON.",
@@ -1409,39 +1291,11 @@ async def generate_exam_revision(req: ExamRevisionRequest):
     )
     timed_test: list[dict[str, Any]] = []
     seen_mcq_tokens: list[set[str]] = []
-    for attempt in range(3):
+    for attempt in range(2):
         needed = req.count - len(timed_test)
         if needed <= 0:
             break
-        ask_cnt = min(needed + 2, 10)
-        mcq_schema = {
-            "type": "object",
-            "properties": {
-                "questions": {
-                    "type": "array",
-                    "minItems": ask_cnt,
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "question": {"type": "string"},
-                            "correct_answer": {"type": "string"},
-                            "wrong_options": {
-                                "type": "array",
-                                "minItems": 3,
-                                "maxItems": 3,
-                                "items": {"type": "string"},
-                            },
-                            "explanation": {"type": "string"},
-                            "page_number": {"type": "integer"},
-                        },
-                        "required": ["question", "correct_answer", "wrong_options", "explanation", "page_number"],
-                        "additionalProperties": False,
-                    },
-                }
-            },
-            "required": ["questions"],
-            "additionalProperties": False,
-        }
+        ask_cnt = min(needed + 1, 8)
         avoid = "\n".join(f"- {q['question']}" for q in timed_test)
         avoid_block = f"\nDo NOT repeat:\n{avoid}\n" if avoid else ""
         mcq_prompt = (
@@ -1455,15 +1309,15 @@ async def generate_exam_revision(req: ExamRevisionRequest):
             raw_mcq = await call_ollama_chat(
                 [{"role": "system", "content": mcq_system}, {"role": "user", "content": mcq_prompt}],
                 model=prof.model,
-                response_format=mcq_schema if attempt < 2 else None,
-                num_predict=min(1600, 320 + ask_cnt * 240),
-                temperature=0.25 if attempt == 0 else 0.45,
-                repeat_penalty=1.12,
-                num_ctx=4096,
+                response_format="json",
+                num_predict=min(1050, 180 + ask_cnt * 155),
+                temperature=0.2 if attempt == 0 else 0.45,
+                repeat_penalty=1.08,
+                num_ctx=3072,
             )
         except Exception as exc:
             if not timed_test:
-                raise HTTPException(status_code=503, detail=f"Local AI service error: {exc}") from exc
+                raise HTTPException(status_code=503, detail=_study_error_detail(exc)) from exc
             break
 
         batch = _parse_quiz_candidates(
@@ -1474,7 +1328,7 @@ async def generate_exam_revision(req: ExamRevisionRequest):
             [],
             max_needed=needed,
             existing_count=len(timed_test),
-            check_grounding=(attempt < 2 and language.lower() == "english"),
+            check_grounding=(attempt == 0 and language.lower() == "english"),
         )
         timed_test.extend(batch)
 

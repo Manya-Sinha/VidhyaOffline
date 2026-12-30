@@ -5,6 +5,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from ..bilingual_glossary import detect_query_script, find_curriculum_hints
 from ..ollama_client import (
     call_ollama_chat,
     list_local_ollama_models,
@@ -123,16 +124,44 @@ def _style_guidance(style: str, custom_preferences: str) -> str:
     return " ".join(parts)
 
 
-def build_system_prompt(mode: str, profile: StudentProfile | None) -> str:
+_RELIABLE_ENGLISH_ONLY_NOTE = {
+    "Kannada",
+    "Tamil",
+    "Telugu",
+    "Malayalam",
+}
+
+
+def _resolve_response_language(pref_language: str, message: str) -> str:
+    pref = (pref_language or "English").strip() or "English"
+    detected = detect_query_script(message)
+    if pref == "English" and detected == "Hindi":
+        return "Hindi"
+    if pref == "English" and detected in _RELIABLE_ENGLISH_ONLY_NOTE:
+        return "English"
+    return pref
+
+
+def build_system_prompt(mode: str, profile: StudentProfile | None, response_language: str | None = None) -> str:
     prof = profile or StudentProfile()
-    language = (prof.language or "English").strip() or "English"
+    language = (response_language or prof.language or "English").strip() or "English"
     lines = [
-        "You are Vidhya, a knowledgeable and encouraging offline AI tutor for school students.",
+        "You are Vidhya, a knowledgeable, careful, and encouraging offline AI tutor for school students.",
         _grade_guidance(prof.grade),
         "CRITICAL RULE: Always adapt your explanation to the student's selected Class/Grade above, regardless of the grade level of the textbook.",
         _style_guidance(prof.learningStyle, prof.customPreferences),
-        f"Always write your entire response in natural, clear {language}.",
+        "FACTUAL ACCURACY RULES (STRICT):",
+        "- Never invent, guess, or fabricate scientific names, definitions, formulas, or numbers.",
+        "- Verify every math statement and list carefully before writing: 1 is NOT a prime number (the smallest prime is 2), and primality is about exact division/factors — never confuse addition with factors.",
+        "- When a student asks to list numbers or items in a range (such as prime numbers from 1 to 100), always give the COMPLETE accurate list for the full range before adding a brief explanation.",
+        "- Do not repeat the same label or sentence multiple times.",
     ]
+    if language in _RELIABLE_ENGLISH_ONLY_NOTE and mode in {"general", "textbook"}:
+        lines.append(
+            f"LANGUAGE CLARITY RULE: Write accurate explanations primarily in simple, clear English with standard subject terms (small offline models lose factual accuracy when translating technical topics purely into {language}); only add a short {language} word or phrase in parentheses if clearly known."
+        )
+    else:
+        lines.append(f"Always write your entire response in natural, clear {language}.")
     if mode == "textbook":
         lines.extend(
             [
@@ -256,16 +285,29 @@ def _resolve_retrieval_query(req: ChatRequest) -> str:
 
 def _prepare_chat_turn(req: ChatRequest) -> tuple[list[dict[str, str]], list[dict[str, Any]], str | None]:
     prof = req.profile or StudentProfile()
-    system_prompt = build_system_prompt(req.mode, prof)
+    response_language = _resolve_response_language(prof.language, f"{req.message} {req.retrievalQuery}")
+    system_prompt = build_system_prompt(req.mode, prof, response_language=response_language)
     user_content = req.message
     sources: list[dict[str, Any]] = []
-    action_note = _action_guidance(req.action, prof.grade, prof.language)
+    action_note = _action_guidance(req.action, prof.grade, response_language)
+    concept_hints = find_curriculum_hints(f"{req.message} {req.retrievalQuery}")
+    hint_block = (
+        "\n\nCURRICULUM CONCEPT REFERENCE (use verbatim facts accurately):\n- " + "\n- ".join(concept_hints)
+        if concept_hints
+        else ""
+    )
 
     if req.mode == "general":
         user_content = (
-            f"STUDENT QUESTION: {req.message}\n\n"
+            f"STUDENT QUESTION: {req.message}{hint_block}\n\n"
             f"{_grade_short_reminder(prof.grade)} "
-            + (action_note if action_note else "Provide a clear, thorough, and helpful explanation with an example.")
+            + (
+                action_note
+                if action_note
+                else (
+                    f"Directly answer the student's full question accurately in {response_language} (include the complete list or exact answer if requested, plus a brief accurate explanation)."
+                )
+            )
         )
     elif req.mode == "textbook":
         target_file = req.filename if req.filename and req.filename != "all" else None
@@ -288,7 +330,7 @@ def _prepare_chat_turn(req: ChatRequest) -> tuple[list[dict[str, str]], list[dic
         chunks = _select_diverse_chunks(raw_chunks, limit=4)
         context_block = _format_chunks_for_prompt(chunks)
         user_content = (
-            f"TEXTBOOK EXCERPTS:\n{context_block}\n\n"
+            f"TEXTBOOK EXCERPTS:\n{context_block}{hint_block}\n\n"
             f"STUDENT QUESTION: {req.message}\n\n"
             f"{_grade_short_reminder(prof.grade)} "
             + (
@@ -336,9 +378,9 @@ async def chat_endpoint(req: ChatRequest):
         answer = await call_ollama_chat(
             messages,
             model=prof.model,
-            num_predict=820 if req.mode in {"general", "textbook"} else 900,
-            temperature=0.3 if req.mode == "textbook" else 0.45,
-            repeat_penalty=1.15,
+            num_predict=700 if req.mode in {"general", "textbook"} else 900,
+            temperature=0.15 if req.mode == "textbook" else 0.2,
+            repeat_penalty=1.08,
             num_ctx=4096,
         )
         if not answer:
@@ -372,9 +414,9 @@ async def chat_stream_endpoint(req: ChatRequest):
             async for delta in stream_ollama_chat(
                 messages,
                 model=prof.model,
-                num_predict=820 if req.mode in {"general", "textbook"} else 900,
-                temperature=0.3 if req.mode == "textbook" else 0.45,
-                repeat_penalty=1.15,
+                num_predict=700 if req.mode in {"general", "textbook"} else 900,
+                temperature=0.15 if req.mode == "textbook" else 0.2,
+                repeat_penalty=1.08,
                 num_ctx=4096,
             ):
                 chunks.append(delta)

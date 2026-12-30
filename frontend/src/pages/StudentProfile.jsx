@@ -15,7 +15,7 @@ function StudentProfile() {
   const { profile, updateProfile } = useStudy();
   const [customPrefs, setCustomPrefs] = useState(profile.customPreferences || '');
   const [statusMessage, setStatusMessage] = useState('');
-  const [modelInfo, setModelInfo] = useState({ available: true, defaultModel: 'llama3.2:latest', models: [] });
+  const [modelInfo, setModelInfo] = useState({ available: true, defaultModel: 'gemma2:2b', models: [] });
 
   useEffect(() => {
     setCustomPrefs(profile.customPreferences || '');
@@ -113,7 +113,7 @@ function StudentProfile() {
               value={profile.model || ''}
               onChange={(event) => handleChange('model', event.target.value)}
             >
-              <option value="">Default ({modelInfo.defaultModel || 'llama3.2:latest'})</option>
+              <option value="">Default ({modelInfo.defaultModel || 'gemma2:2b'})</option>
               {availableModels.map((m) => (
                 <option key={m.name} value={m.name}>
                   {m.name} ({(m.size / (1024 ** 3)).toFixed(1)} GB)
