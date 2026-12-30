@@ -16,7 +16,6 @@ Offline-first AI learning platform for school students (**Classes 1–12**), bui
   - **English STT:** `Systran/faster-whisper-small` (`int8`, `faster-whisper-base` fallback) with VAD, domain prompt, DC removal, and edge silence padding (`7.01%` benchmark WER).
   - **Hindi & Kannada STT:** Single multilingual `AI4Bharat IndicConformer 600M (ONNX int8)` model with silence-floor rejection and chunking for long recordings (`10.32%` Hindi WER, `9.22%` Kannada normalized WER). Only one STT model family is kept in RAM at a time alongside Ollama.
   - **Transcript Review:** Edit recognized voice queries before sending.
-  - **Optional TTS:** Local neural Hindi voice (`Piper hi_IN-rohan-medium`) and host OS Windows SAPI5 (`pyttsx3`); languages without a voice pack stay cleanly in text-only mode.
 - **Interactive Mind Maps**
   - Expand/collapse concept hierarchy, click any node for a textbook-grounded explanation + example, export to **PNG** or **PDF**, and save to Saved Materials.
 - **Spaced-Repetition Flashcards (SM-2)**
@@ -71,7 +70,7 @@ Then open **`http://127.0.0.1:8000`**.
    npm.cmd run build
    Set-Location ..
    ```
-4. **Local Ollama LLM:** `ollama pull llama3.2:latest` (or `gemma2:2b` selectable in **Student Profile**).
+4. **Local Ollama LLM:** `ollama pull gemma2:2b` (recommended default; `llama3.2:latest` and `qwen2.5:3b` also selectable in **Student Profile**).
 5. **Run Backend Route Tests (isolated temp DB & uploads):**
    ```powershell
    .\.venv\Scripts\python.exe -m unittest discover -s tests -v

@@ -10,6 +10,13 @@ import httpx
 _clients_by_loop: WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = WeakKeyDictionary()
 
 
+DEFAULT_OLLAMA_MODEL = "gemma2:2b"
+
+
+def _default_model_name() -> str:
+    return (os.getenv("LLM_MODEL") or DEFAULT_OLLAMA_MODEL).strip() or DEFAULT_OLLAMA_MODEL
+
+
 def _ollama_base_url() -> str:
     raw = os.getenv("LLM_API", "http://localhost:11434/api/chat").strip()
     for suffix in ("/api/chat", "/api/generate", "/api/tags"):
@@ -54,7 +61,7 @@ def _build_chat_payload(
     num_ctx: int = 4096,
 ) -> tuple[str, dict[str, Any]]:
     llm_api = os.getenv("LLM_API", "http://localhost:11434/api/chat")
-    default_model = os.getenv("LLM_MODEL", "llama3.2:latest")
+    default_model = _default_model_name()
     model = (model_override or "").strip() or default_model
     payload: dict[str, Any] = {
         "model": model,
@@ -137,7 +144,7 @@ async def stream_ollama_chat(
 
 
 async def list_local_ollama_models() -> dict[str, Any]:
-    default_model = os.getenv("LLM_MODEL", "llama3.2:latest")
+    default_model = _default_model_name()
     tags_url = f"{_ollama_base_url()}/api/tags"
     try:
         client = get_ollama_client()
@@ -160,7 +167,7 @@ async def list_local_ollama_models() -> dict[str, Any]:
 
 async def warm_ollama() -> None:
     llm_api = os.getenv("LLM_API", "http://localhost:11434/api/chat")
-    model = os.getenv("LLM_MODEL", "llama3.2:latest")
+    model = _default_model_name()
     try:
         client = get_ollama_client()
         await client.post(

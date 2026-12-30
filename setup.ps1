@@ -13,7 +13,7 @@
 [CmdletBinding()]
 param(
     [switch]$SkipDownloads,
-    [string]$OllamaModel = "llama3.2:latest"
+    [string]$OllamaModel = "gemma2:2b"
 )
 
 $ErrorActionPreference = "Stop"

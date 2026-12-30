@@ -7,7 +7,6 @@ import {
   pickRecorderMimeType,
   prepareAudioForTranscription,
   requestMicStream,
-  synthesizeSpeech,
   transcribeAudio,
 } from '../api/speech';
 import { useStudy } from '../context/StudyContext';
@@ -86,14 +85,11 @@ function AITutor() {
   const [voiceStatus, setVoiceStatus] = useState('');
   const [voiceError, setVoiceError] = useState('');
   const [speechCaps, setSpeechCaps] = useState(null);
-  const [speakingIndex, setSpeakingIndex] = useState(null);
   const [expandedCitation, setExpandedCitation] = useState(null);
   const mediaRecorderRef = useRef(null);
   const streamRef = useRef(null);
   const chunksRef = useRef([]);
   const stopDelayTimerRef = useRef(null);
-  const audioRef = useRef(null);
-  const audioUrlRef = useRef('');
   const draftRef = useRef(draft);
   const speechLanguageRef = useRef(speechLanguage);
 
@@ -104,17 +100,6 @@ function AITutor() {
   useEffect(() => {
     speechLanguageRef.current = speechLanguage;
   }, [speechLanguage]);
-
-  useEffect(() => {
-    if (audioRef.current) {
-      audioRef.current.pause();
-      setSpeakingIndex(null);
-    }
-    if (audioUrlRef.current) {
-      URL.revokeObjectURL(audioUrlRef.current);
-      audioUrlRef.current = '';
-    }
-  }, [profile.language]);
 
   useEffect(() => {
     if (profile.language) {
@@ -133,12 +118,6 @@ function AITutor() {
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => track.stop());
       }
-      if (audioRef.current) {
-        audioRef.current.pause();
-      }
-      if (audioUrlRef.current) {
-        URL.revokeObjectURL(audioUrlRef.current);
-      }
     };
   }, []);
 
@@ -146,9 +125,6 @@ function AITutor() {
     ? Object.keys(speechCaps.languages)
     : defaultSpeechLanguages;
   const langSupport = speechCaps?.languages?.[speechLanguage];
-  const ttsSupportedForLang = Boolean(
-    speechCaps && (speechCaps.ttsLanguages || []).includes(profile.language)
-  );
 
   async function toggleRecording() {
     setVoiceError('');
@@ -256,52 +232,6 @@ function AITutor() {
       setVoiceError(describeMicError(err));
       setIsRecording(false);
       setIsFinalizingRecording(false);
-    }
-  }
-
-  async function toggleSpeakMessage(index, text) {
-    setVoiceError('');
-    if (speakingIndex === index) {
-      audioRef.current?.pause();
-      if (audioUrlRef.current) {
-        URL.revokeObjectURL(audioUrlRef.current);
-        audioUrlRef.current = '';
-      }
-      setSpeakingIndex(null);
-      return;
-    }
-    if (audioRef.current) {
-      audioRef.current.pause();
-    }
-    if (audioUrlRef.current) {
-      URL.revokeObjectURL(audioUrlRef.current);
-      audioUrlRef.current = '';
-    }
-    setSpeakingIndex(index);
-    try {
-      const wavBlob = await synthesizeSpeech(text, profile.language);
-      const url = URL.createObjectURL(wavBlob);
-      audioUrlRef.current = url;
-      const audio = new Audio(url);
-      audioRef.current = audio;
-      audio.onended = () => {
-        if (audioUrlRef.current === url) {
-          URL.revokeObjectURL(url);
-          audioUrlRef.current = '';
-        }
-        setSpeakingIndex(null);
-      };
-      audio.onerror = () => {
-        if (audioUrlRef.current === url) {
-          URL.revokeObjectURL(url);
-          audioUrlRef.current = '';
-        }
-        setSpeakingIndex(null);
-      };
-      await audio.play();
-    } catch (err) {
-      setSpeakingIndex(null);
-      setVoiceError(err.message);
     }
   }
 
@@ -543,16 +473,6 @@ function AITutor() {
                       {isTextbookReply ? 'Textbook' : 'General'}
                     </span>
                   )}
-                  {entry.role === 'assistant' && !entry.isStreaming && entry.content && ttsSupportedForLang && (
-                    <button
-                      type="button"
-                      className="listen-button"
-                      onClick={() => toggleSpeakMessage(index, entry.content)}
-                      aria-label={speakingIndex === index ? 'Stop reading aloud' : 'Listen to answer'}
-                    >
-                      {speakingIndex === index ? '■ Stop' : '🔊 Listen'}
-                    </button>
-                  )}
                 </div>
                 <div className="chat-message-body">
                   {isThinking
@@ -622,11 +542,6 @@ function AITutor() {
         {voiceStatus && <p className="status-message" role="status">{voiceStatus}</p>}
         {!voiceStatus && langSupport?.note && (
           <p className="result-meta" style={{ marginTop: 0 }}>{langSupport.note}</p>
-        )}
-        {speechCaps && !ttsSupportedForLang && (
-          <p className="result-meta" style={{ marginTop: 0 }}>
-            Text-only mode: no offline read-aloud voice pack is installed for {profile.language} (voice packs are optional).
-          </p>
         )}
         {saveMessage && (
           <p className="status-message" role="status">

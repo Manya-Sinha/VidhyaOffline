@@ -364,6 +364,17 @@ class VidhyaBackendRoutesTest(unittest.TestCase):
             self.assertGreater(len(rc.json()["sources"]), 0)
             self.assertIn("Page 1", rc.json()["answer"])
 
+        # Verify bilingual curriculum anchors & script resolution on Hindi and Kannada queries
+        kn_msgs, _, _ = ai_route._prepare_chat_turn(
+            ai_route.ChatRequest(mode="general", message="ಒಂದು ಇಂದ ನೂರ ತನಕ ಪ್ರೈಮ್ ನಂಬರ್ಸ್ ಹೇಳಿ")
+        )
+        self.assertIn("2, 3, 5", kn_msgs[-1]["content"])
+        hi_msgs, _, _ = ai_route._prepare_chat_turn(
+            ai_route.ChatRequest(mode="general", message="बल के कितने प्रकार होते हैं")
+        )
+        self.assertIn("Contact Forces", hi_msgs[-1]["content"])
+        self.assertIn("Hindi", hi_msgs[0]["content"])
+
     def test_07_speech_routes(self) -> None:
         r_caps = self.client.get("/api/speech/capabilities")
         self.assertEqual(r_caps.status_code, 200)
