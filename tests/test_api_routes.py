@@ -407,6 +407,96 @@ class VidhyaBackendRoutesTest(unittest.TestCase):
         r_del_all = self.client.delete("/api/documents")
         self.assertEqual(r_del_all.status_code, 200)
 
+    def test_08_timeout_formatting_and_chunk_filtering(self) -> None:
+        import asyncio
+        import httpx
+        from backend import ollama_client
+
+        async def _get_timeout_read() -> float:
+            client = ollama_client.get_ollama_client()
+            return float(client.timeout.read or 0)
+
+        self.assertGreaterEqual(asyncio.run(_get_timeout_read()), 300.0)
+
+        formatted = ollama_client._format_ollama_error(httpx.ReadTimeout(""))
+        self.assertIn("timed out", formatted.lower())
+
+        grid_text = "\n".join(["TTh", "Th", "H", "T", "O", "1", "0", "0", "0", "0", "9", "9"])
+        prose_text = (
+            "Numbers are used in daily life to count distances between towns and compare populations.\n"
+            "Ten thousand is written as 10,000 and comes right after 9,999."
+        )
+        self.assertTrue(study_route._is_digit_table_chunk(grid_text))
+        self.assertFalse(study_route._is_digit_table_chunk(prose_text))
+
+        blank_err_detail = study_route._study_error_detail(httpx.ReadTimeout(""))
+        self.assertIn("ReadTimeout", blank_err_detail)
+        self.assertTrue(blank_err_detail.endswith(".") or "timed out" in blank_err_detail.lower())
+
+        self.assertTrue(
+            study_route._is_bad_flashcard_text(
+                "What is 10,000 equal to?",
+                "10,000 is equal to 10,000.",
+            )
+        )
+        self.assertTrue(
+            study_route._is_bad_flashcard_text(
+                "How many rooms exist?",
+                "This question is not answered in the text.",
+            )
+        )
+        bad_mcq_json = json.dumps({
+            "questions": [
+                {
+                    "question": "How many classrooms are there in the school?",
+                    "correct_answer": "This question is not answered in the text.",
+                    "wrong_options": ["10", "20", "30"],
+                    "explanation": "Not answered in the text.",
+                    "page_number": 1,
+                },
+                {
+                    "question": "How many words are in the 200-page book with 50 words per page?",
+                    "correct_answer": "10,000",
+                    "wrong_options": ["500 words", "1,000 words", "10,000 words"],
+                    "explanation": "200 x 50 equals 10,000 words.",
+                    "page_number": 1,
+                },
+            ]
+        })
+        self.assertEqual(
+            study_route._parse_quiz_candidates(
+                bad_mcq_json,
+                "numbers_unit1.pdf",
+                [{"page_number": 1, "text": prose_text}],
+                [],
+                [],
+                max_needed=5,
+                existing_count=0,
+                check_grounding=False,
+            ),
+            [],
+        )
+
+        pdf_bytes = _make_sample_pdf_bytes(prose_text)
+        self.client.post(
+            "/api/documents/upload",
+            files={"file": ("numbers_unit1.pdf", pdf_bytes, "application/pdf")},
+        )
+        with patch.object(
+            study_route,
+            "call_ollama_chat",
+            new_callable=AsyncMock,
+            side_effect=httpx.ReadTimeout(""),
+        ):
+            r_err = self.client.post(
+                "/api/study/quiz",
+                json={"filename": "numbers_unit1.pdf", "count": 3},
+            )
+            self.assertEqual(r_err.status_code, 503)
+            self.assertIn("ReadTimeout", r_err.json()["detail"])
+
+        self.client.delete("/api/documents/numbers_unit1.pdf")
+
 
 if __name__ == "__main__":
     unittest.main()

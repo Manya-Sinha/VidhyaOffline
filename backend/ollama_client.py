@@ -32,7 +32,7 @@ def get_ollama_client() -> httpx.AsyncClient:
         # Local Ollama calls must bypass any system HTTP_PROXY/HTTPS_PROXY.
         client = httpx.AsyncClient(
             trust_env=False,
-            timeout=httpx.Timeout(240.0, connect=10.0),
+            timeout=httpx.Timeout(300.0, connect=10.0),
             limits=httpx.Limits(max_keepalive_connections=4, max_connections=8),
         )
         _clients_by_loop[loop] = client
@@ -81,6 +81,21 @@ def _build_chat_payload(
     return llm_api, payload
 
 
+def _format_ollama_error(exc: Exception) -> str:
+    if isinstance(exc, httpx.TimeoutException):
+        return (
+            "Local Ollama timed out on CPU before finishing generation. "
+            "Try requesting fewer items (3–5) or entering a specific chapter/topic."
+        )
+    if isinstance(exc, httpx.ConnectError):
+        return "Could not reach Ollama at http://localhost:11434. Ensure the Ollama app is running locally."
+    if isinstance(exc, httpx.HTTPStatusError):
+        body = (exc.response.text or "").strip()[:180]
+        return f"Ollama returned HTTP {exc.response.status_code}" + (f": {body}" if body else "")
+    msg = str(exc).strip()
+    return msg or type(exc).__name__
+
+
 async def call_ollama_chat(
     messages: list[dict[str, str]],
     *,
@@ -102,10 +117,13 @@ async def call_ollama_chat(
         num_ctx=num_ctx,
     )
     client = get_ollama_client()
-    resp = await client.post(llm_api, json=payload)
-    resp.raise_for_status()
-    data = resp.json()
-    return data.get("message", {}).get("content", "")
+    try:
+        resp = await client.post(llm_api, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+        return data.get("message", {}).get("content", "")
+    except Exception as exc:
+        raise RuntimeError(_format_ollama_error(exc)) from exc
 
 
 async def stream_ollama_chat(
@@ -127,20 +145,23 @@ async def stream_ollama_chat(
         num_ctx=num_ctx,
     )
     client = get_ollama_client()
-    async with client.stream("POST", llm_api, json=payload) as resp:
-        resp.raise_for_status()
-        async for line in resp.aiter_lines():
-            if not line:
-                continue
-            try:
-                chunk = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            delta = (chunk.get("message") or {}).get("content") or ""
-            if delta:
-                yield delta
-            if chunk.get("done"):
-                break
+    try:
+        async with client.stream("POST", llm_api, json=payload) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line:
+                    continue
+                try:
+                    chunk = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                delta = (chunk.get("message") or {}).get("content") or ""
+                if delta:
+                    yield delta
+                if chunk.get("done"):
+                    break
+    except Exception as exc:
+        raise RuntimeError(_format_ollama_error(exc)) from exc
 
 
 async def list_local_ollama_models() -> dict[str, Any]:
