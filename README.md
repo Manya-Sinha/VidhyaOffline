@@ -87,6 +87,7 @@ Then open **`http://127.0.0.1:8000`**.
 | English Fallback STT | `Systran/faster-whisper-small` / `faster-whisper-base` (`int8`) | MIT | English offline STT & fallback |
 | Hindi Neural TTS (optional) | `rhasspy/piper` (`hi_IN-rohan-medium`) + `pyttsx3` | MIT / MPL-2.0 | Offline read-aloud when voice pack installed |
 | Offline OCR | `rapidocr-onnxruntime`, `monkt/paddleocr-onnx` (`PP-OCRv5` det/en), `PaddlePaddle/devanagari_PP-OCRv5_mobile_rec_onnx`, `JaidedAI/EasyOCR` (`kannada_g2` v1.2 ONNX export) | Apache-2.0 | English, Hindi & Kannada scanned PDF OCR |
+| Indic Translation (optional) | `facebook/nllb-200-distilled-600M` (`CTranslate2 int8`) | CC-BY-NC-4.0 | Fast offline localization of summaries, quizzes, flashcards, mind maps & tutor replies into Kannada, Hindi, Tamil, Telugu & Malayalam (unloaded after each request) |
 | PDF Engine | `PyMuPDF` (`pymupdf`) | AGPL-3.0 | PDF parsing, rendering & HTML-to-PDF export |
 
 ### Open-Source Inspirations & Credits

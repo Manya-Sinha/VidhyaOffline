@@ -497,6 +497,97 @@ class VidhyaBackendRoutesTest(unittest.TestCase):
 
         self.client.delete("/api/documents/numbers_unit1.pdf")
 
+    def test_09_kannada_localization_and_sanitization(self) -> None:
+        from backend import translator
+
+        lang_en, loc_en = study_route._resolve_study_prompt_language("English", "Plants use sunlight.")
+        self.assertEqual((lang_en, loc_en), ("English", False))
+
+        self.assertEqual(
+            study_route._clean_example_or_syntax("SELECT NearestHundreds(2346) FROM Table1;", "Rounding numbers"),
+            "",
+        )
+        self.assertEqual(
+            study_route._clean_example_or_syntax("1 km = 1,000 m", "Measuring distances"),
+            "1 km = 1,000 m",
+        )
+
+        lang_kn, loc_kn = study_route._resolve_study_prompt_language("Kannada", "People walked or used boats.")
+        if translator.is_nllb_available():
+            self.assertEqual((lang_kn, loc_kn), ("English", True))
+        else:
+            self.assertIn("ಕನ್ನಡ", lang_kn)
+
+        kn_book_lang, _ = study_route._resolve_study_prompt_language("Kannada", "ಸಂಖ್ಯೆಗಳನ್ನು ಸಮೀಪದ ಹತ್ತಕ್ಕೆ ಸುತ್ತು ಮಾಡುವುದು.")
+        self.assertIn("ಕನ್ನಡ", kn_book_lang)
+
+        pdf_bytes = _make_sample_pdf_bytes(
+            "About a hundred years ago, there were far fewer vehicles, so people walked or used animals and boats. "
+            "Kilometres measure long distances on land."
+        )
+        self.client.post(
+            "/api/documents/upload",
+            files={"file": ("travel_kn.pdf", pdf_bytes, "application/pdf")},
+        )
+
+        en_summary_payload = json.dumps({
+            "title": "Class 5 Study Notes: Travelling and Distances",
+            "overview": "This chapter explains how people travelled in the past and how distances are measured.",
+            "sections": [
+                {
+                    "heading": "History of Travel",
+                    "explanation": "A hundred years ago, people walked or used animals and boats.",
+                    "example_or_syntax": "1 km = 1,000 m",
+                    "page_number": 1,
+                }
+            ],
+            "key_points": [{"point": "Kilometres measure long distances on land.", "page_number": 1}],
+            "definitions_and_examples": [
+                {"term": "Distance", "explanation": "Space between two places.", "page_number": 1}
+            ],
+        })
+
+        with patch.object(study_route, "call_ollama_chat", new_callable=AsyncMock, return_value=en_summary_payload):
+            r_sum = self.client.post(
+                "/api/study/summary",
+                json={"filename": "travel_kn.pdf", "profile": {"grade": 5, "language": "Kannada"}},
+            )
+            self.assertEqual(r_sum.status_code, 200, r_sum.text)
+            body = r_sum.json()
+            if translator.is_nllb_available():
+                self.assertTrue(translator.has_target_script(body["title"], "Kannada", min_chars=3), body)
+                self.assertTrue(translator.has_target_script(body["overview"], "Kannada", min_chars=6), body)
+                self.assertTrue(
+                    translator.has_target_script(body["sections"][0]["explanation"], "Kannada", min_chars=6),
+                    body,
+                )
+                self.assertTrue(
+                    translator.has_target_script(body["key_points"][0]["point"], "Kannada", min_chars=6),
+                    body,
+                )
+
+        if translator.is_nllb_available():
+            with patch.object(
+                ai_route,
+                "call_ollama_chat",
+                new_callable=AsyncMock,
+                return_value="Prime numbers have only two factors.\nPrimes from 1 to 11: 2, 3, 5, 7, 11",
+            ):
+                r_chat = self.client.post(
+                    "/api/ai/chat",
+                    json={
+                        "mode": "general",
+                        "message": "Tell me prime numbers",
+                        "profile": {"grade": 5, "language": "Kannada"},
+                    },
+                )
+                self.assertEqual(r_chat.status_code, 200, r_chat.text)
+                ans = r_chat.json()["answer"]
+                self.assertTrue(translator.has_target_script(ans, "Kannada", min_chars=5), ans)
+                self.assertIn("2, 3, 5, 7, 11", ans)
+
+        self.client.delete("/api/documents/travel_kn.pdf")
+
 
 if __name__ == "__main__":
     unittest.main()
