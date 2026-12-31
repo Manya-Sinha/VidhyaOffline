@@ -10,6 +10,12 @@ from sqlmodel import delete, select
 from .db import RecentQuizQuestion, get_session, utc_now_iso
 from .ollama_client import call_ollama_chat
 from .srs import enroll_flashcards, make_card_key
+from .translator import (
+    LANGUAGE_META,
+    has_target_script,
+    is_nllb_available,
+    localize_study_result,
+)
 from .rag import (
     _tokenize_keywords,
     get_book_chunks,
@@ -88,6 +94,38 @@ def _study_error_detail(exc: Exception) -> str:
     if msg:
         return f"Local AI service error: {msg}"
     return f"Local AI service error ({type(exc).__name__}): local model request timed out or failed."
+
+
+def _resolve_study_prompt_language(language: str, context_text: str) -> tuple[str, bool]:
+    """Return (prompt_language_label, should_post_localize).
+
+    When the student chooses an Indian language and NLLB-200 is available offline, generate
+    accurate grounded content in English first for non-native textbooks, then translate locally
+    so small 2B-3B models do not hallucinate facts or lose schema fidelity.
+    """
+    clean_lang = (language or "English").strip() or "English"
+    meta = LANGUAGE_META.get(clean_lang)
+    if not meta:
+        return clean_lang, False
+    nllb_ready = is_nllb_available()
+    if context_text and has_target_script(context_text, clean_lang, min_chars=25):
+        return meta["native_label"], nllb_ready
+    if nllb_ready:
+        return "English", True
+    return meta["native_label"], False
+
+
+def _clean_example_or_syntax(raw_val: str, context_text: str) -> str:
+    val = str(raw_val or "").strip()
+    if not val or val.lower() in {"none", "n/a", "null"}:
+        return ""
+    lower_val = val.lower()
+    lower_ctx = context_text.lower()
+    if ("select " in lower_val and " from " in lower_val and "select " not in lower_ctx) or (
+        "print(" in lower_val and "print(" not in lower_ctx
+    ):
+        return ""
+    return val
 
 
 def _select_study_chunks(
@@ -342,11 +380,12 @@ async def generate_flashcards(req: StudyGenerateRequest):
         raise HTTPException(status_code=422, detail="No readable textbook content found for flashcards.")
 
     context_text = _format_context(chunks)
+    prompt_lang, should_localize = _resolve_study_prompt_language(language, context_text)
     system_prompt = "\n".join(
         [
             "You are an expert school teacher creating high-quality revision flashcards from textbook content.",
             _grade_guidance(prof.grade),
-            f"Write all flashcards in {language}.",
+            f"Write all flashcards in {prompt_lang}.",
             "STRICT QUALITY RULES:",
             "- Use ONLY facts, concepts, definitions, or solved examples that HAVE a definite answer in the textbook (NEVER copy unanswered classroom discussion/homework prompts or write 'not answered in the text').",
             "- 'front' must be a clear, specific question or concept prompt (never fill-in-the-blank '_____').",
@@ -404,7 +443,7 @@ async def generate_flashcards(req: StudyGenerateRequest):
             card_type = str(item.get("card_type", "Concept")).strip() or "Concept"
             if _is_bad_flashcard_text(front, back):
                 continue
-            if language.lower() == "english" and not _is_grounded_in_chunks(f"{front} {back}", chunks, min_ratio=0.14):
+            if attempt == 0 and prompt_lang.lower() == "english" and not _is_grounded_in_chunks(f"{front} {back}", chunks, min_ratio=0.14):
                 continue
             front_key = re.sub(r"[^a-z0-9\u0900-\u0dff]+", "", front.lower())
             if not front_key or front_key in seen_fronts:
@@ -435,13 +474,19 @@ async def generate_flashcards(req: StudyGenerateRequest):
             detail="Could not generate valid flashcards from this section. Try specifying a topic or generating again.",
         )
 
-    enroll_flashcards(cards, source_book=req.filename)
     pages_used = sorted({c["page"] for c in cards})
-    return {
+    result: dict[str, Any] = {
         "cards": cards,
         "notice": f"Generated {len(cards)} textbook-grounded flashcards from pages {', '.join(map(str, pages_used))}.",
         "sources": [{"filename": req.filename, "pages": pages_used}],
     }
+    if should_localize:
+        result = await localize_study_result(result, language)
+        for card in result["cards"]:
+            card["cardKey"] = make_card_key(req.filename, card["front"], card["back"])
+
+    enroll_flashcards(result["cards"], source_book=req.filename)
+    return result
 
 
 def _clean_option(text: str) -> str:
@@ -621,6 +666,7 @@ async def generate_quiz(req: StudyGenerateRequest):
     excluded_token_sets = [_tokenize_keywords(q) for q in combined_excluded]
 
     context_text = _format_context(chunks)
+    prompt_lang, should_localize = _resolve_study_prompt_language(language, context_text)
     difficulty_note = (
         "Keep questions concrete, straightforward, and easy to understand for primary students."
         if prof.grade <= 5
@@ -631,7 +677,7 @@ async def generate_quiz(req: StudyGenerateRequest):
             "You are an experienced school teacher designing textbook multiple-choice quizzes.",
             _grade_guidance(prof.grade),
             difficulty_note,
-            f"Write all questions, options, and explanations in {language}.",
+            f"Write all questions, options, and explanations in {prompt_lang}.",
             "STRICT QUIZ QUALITY RULES:",
             "- Base every question strictly on facts, rules, or solved examples whose answer IS clearly given in TEXTBOOK CONTENT (NEVER ask unanswered classroom prompts or write 'not answered in the text').",
             "- Double-check all numbers, arithmetic, and place values against the text so there is only 1 right option (never repeat the same number with/without a unit).",
@@ -689,7 +735,7 @@ async def generate_quiz(req: StudyGenerateRequest):
             excluded_token_sets=excluded_token_sets,
             max_needed=needed,
             existing_count=len(questions),
-            check_grounding=(language.lower() == "english"),
+            check_grounding=(attempt == 0 and prompt_lang.lower() == "english"),
         )
         questions.extend(batch)
 
@@ -699,15 +745,18 @@ async def generate_quiz(req: StudyGenerateRequest):
             detail="Could not generate fresh quiz questions from this section. Try another topic or generate again.",
         )
 
-    _save_recent_quiz_questions(req.filename, topic_clean, [q["question"] for q in questions])
-
     pages_used = sorted({q["page"] for q in questions})
-    return {
+    result: dict[str, Any] = {
         "questions": questions,
         "topic": topic_clean,
         "notice": f"Generated {len(questions)} fresh textbook-grounded quiz questions from pages {', '.join(map(str, pages_used))}.",
         "sources": [{"filename": req.filename, "pages": pages_used}],
     }
+    if should_localize:
+        result = await localize_study_result(result, language)
+
+    _save_recent_quiz_questions(req.filename, topic_clean, [q["question"] for q in result["questions"]])
+    return result
 
 
 @router.post("/api/study/summary")
@@ -732,21 +781,21 @@ async def generate_summary(req: StudyGenerateRequest):
         raise HTTPException(status_code=422, detail="No readable textbook content found to summarize.")
 
     context_text = _format_context(chunks)
+    prompt_lang, should_localize = _resolve_study_prompt_language(language, context_text)
     mode_instruction = (
-        "Create comprehensive KEY-POINT STUDY NOTES covering every important topic, rule, definition, and syntax/example in the excerpts."
+        "Create concise KEY-POINT STUDY NOTES covering every important topic, rule, definition, and concrete example in the excerpts."
         if summary_type == "key_points"
-        else "Create comprehensive, structured CHAPTER STUDY NOTES with an overview, detailed topic-by-topic sections (including explanations, examples, and exact SQL/code syntax or formulas where present in the text), key points, and important definitions."
+        else "Create concise, structured CHAPTER STUDY NOTES with an overview, topic-by-topic sections (including explanations and a concrete example or formula only when shown in the text), key points, and important definitions."
     )
 
     system_prompt = "\n".join(
         [
             "You are an expert school teacher creating comprehensive, high-value study notes from textbook content.",
             _grade_guidance(prof.grade),
-            f"Write the entire summary in {language}.",
-            mode_instruction,
+            f"Write the entire summary in {prompt_lang}.",
             "STRICT SUMMARY RULES:",
-            "- Cover ALL major concepts, subtopics, rules, examples, and SQL syntax/commands/formulas present in the textbook excerpts (do NOT give a tiny shallow summary).",
-            "- Use ONLY information grounded in the textbook excerpts. Never invent unrelated facts.",
+            mode_instruction,
+            "- Cover the major concepts, rules, and examples present in the textbook excerpts without inventing unrelated code or outside facts.",
             "- Cite the integer page_number from the [Page N] marker on every section, key point, and definition.",
             "- Return ONLY valid JSON.",
         ]
@@ -765,7 +814,7 @@ async def generate_summary(req: StudyGenerateRequest):
             + (f" focusing on '{req.topic}'" if req.topic.strip() else "")
             + f". {_grade_short_reminder(prof.grade)}{retry_hint}\n"
             + 'Schema: {"title":"...","overview":"...","sections":[{"heading":"...","explanation":"...","example_or_syntax":"...","page_number":1}],"key_points":[{"point":"...","page_number":1}],"definitions_and_examples":[{"term":"...","explanation":"...","page_number":1}]}.\n'
-            + "Include 2-3 concise sections (preserving exact SQL syntax, commands, or concrete examples in example_or_syntax when present in the text), 3-4 crisp key_points, and 2-3 definitions_and_examples.\n\n"
+            + "Include 2-3 concise sections (give a concrete textbook example or formula in example_or_syntax ONLY if explicitly shown in the excerpts, otherwise \"\"), 3-4 crisp key_points, and 2-3 definitions_and_examples.\n\n"
             + context_text
         )
 
@@ -796,7 +845,7 @@ async def generate_summary(req: StudyGenerateRequest):
                 continue
             heading = re.sub(r"\s+", " ", str(item.get("heading", ""))).strip()
             explanation = re.sub(r"\s+", " ", str(item.get("explanation", ""))).strip()
-            example_or_syntax = str(item.get("example_or_syntax", "")).strip()
+            example_or_syntax = _clean_example_or_syntax(item.get("example_or_syntax", ""), context_text)
             if not heading or not explanation or heading.lower() in seen_headings:
                 continue
             seen_headings.add(heading.lower())
@@ -856,7 +905,7 @@ async def generate_summary(req: StudyGenerateRequest):
             *(int(c["page_number"]) for c in chunks[:2]),
         }
     )
-    return {
+    result: dict[str, Any] = {
         "title": title,
         "summaryType": summary_type,
         "overview": overview,
@@ -868,6 +917,9 @@ async def generate_summary(req: StudyGenerateRequest):
         "notice": f"Generated {summary_type.replace('_', ' ')} grounded in pages {', '.join(map(str, pages_used))}.",
         "sources": [{"filename": req.filename, "pages": pages_used}],
     }
+    if should_localize:
+        result = await localize_study_result(result, language)
+    return result
 
 
 def _normalize_mindmap_node(
@@ -973,6 +1025,7 @@ async def generate_mindmap(req: StudyGenerateRequest):
 
     map_subject = topic_clean or (filename_clean.rsplit(".", 1)[0] if filename_clean else "Study Topic")
     context_text = _format_context(chunks) if chunks else ""
+    prompt_lang, should_localize = _resolve_study_prompt_language(language, context_text or topic_clean)
 
     source_rule = (
         "- Use ONLY concepts, facts, and terms grounded in the TEXTBOOK EXCERPTS. Set integer page_number from [Page N].\n"
@@ -983,7 +1036,7 @@ async def generate_mindmap(req: StudyGenerateRequest):
         [
             "You are an expert school teacher creating a structured, student-friendly concept mind map.",
             _grade_guidance(prof.grade),
-            f"CRITICAL LANGUAGE RULE: Write ALL titles, node labels, and summaries strictly in clear, natural {language}.",
+            f"CRITICAL LANGUAGE RULE: Write ALL titles, node labels, and summaries strictly in clear, natural {prompt_lang}.",
             "MIND MAP STRUCTURE RULES:",
             "- Create 1 central root node, 3 to 4 concise main branches covering distinct big ideas, and 2 sub-nodes under each branch.",
             "- Keep each label short and scannable (2 to 5 words) so nodes fit neatly on an interactive diagram.",
@@ -994,7 +1047,9 @@ async def generate_mindmap(req: StudyGenerateRequest):
     )
 
     normalized_root: dict[str, Any] | None = None
+    fallback_root: dict[str, Any] | None = None
     map_title = map_subject
+    fallback_title = map_subject
 
     for attempt in range(2):
         retry_hint = " CRITICAL: Return strict valid JSON with non-empty branches." if attempt > 0 else ""
@@ -1018,7 +1073,7 @@ async def generate_mindmap(req: StudyGenerateRequest):
                 [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
                 model=prof.model,
                 response_format="json",
-                num_predict=900,
+                num_predict=1050,
                 temperature=0.2 if attempt == 0 else 0.4,
                 repeat_penalty=1.08,
                 num_ctx=3072,
@@ -1030,7 +1085,7 @@ async def generate_mindmap(req: StudyGenerateRequest):
         if not parsed:
             continue
 
-        raw_root = parsed.get("root")
+        raw_root = parsed.get("root") if isinstance(parsed.get("root"), dict) else (parsed if "children" in parsed else None)
         candidate_root = _normalize_mindmap_node(
             raw_root,
             node_id="root",
@@ -1042,6 +1097,13 @@ async def generate_mindmap(req: StudyGenerateRequest):
             normalized_root = candidate_root
             map_title = re.sub(r"\s+", " ", str(parsed.get("title", ""))).strip() or candidate_root["label"]
             break
+        if candidate_root and len(candidate_root.get("children") or []) >= 1 and fallback_root is None:
+            fallback_root = candidate_root
+            fallback_title = re.sub(r"\s+", " ", str(parsed.get("title", ""))).strip() or candidate_root["label"]
+
+    if not normalized_root and fallback_root:
+        normalized_root = fallback_root
+        map_title = fallback_title
 
     if not normalized_root:
         raise HTTPException(
@@ -1063,7 +1125,7 @@ async def generate_mindmap(req: StudyGenerateRequest):
         else f"Generated interactive mind map for '{topic_clean or map_title}'."
     )
 
-    return {
+    result: dict[str, Any] = {
         "title": map_title,
         "topic": topic_clean,
         "root": normalized_root,
@@ -1072,6 +1134,9 @@ async def generate_mindmap(req: StudyGenerateRequest):
         "notice": notice,
         "sources": [{"filename": filename_clean, "pages": pages_used}] if filename_clean else [],
     }
+    if should_localize:
+        result = await localize_study_result(result, language)
+    return result
 
 
 @router.post("/api/study/mindmap/explain")
@@ -1098,11 +1163,13 @@ async def explain_mindmap_node(req: MindMapNodeExplainRequest):
     if chunks:
         page_num = _match_best_page(f"{node_label} {req.nodeSummary}", chunks, req.page)
 
+    node_context = _format_context(chunks) if chunks else f"{node_label} {req.nodeSummary}"
+    prompt_lang, should_localize = _resolve_study_prompt_language(language, node_context)
     system_prompt = "\n".join(
         [
             "You are Vidhya, a warm and clear school tutor explaining one node of a study mind map.",
             _grade_guidance(prof.grade),
-            f"Write your entire explanation and example strictly in natural, clear {language}.",
+            f"Write your entire explanation and example strictly in natural, clear {prompt_lang}.",
             (
                 "Explain strictly from the TEXTBOOK EXCERPTS without inventing outside facts."
                 if chunks
@@ -1152,13 +1219,16 @@ async def explain_mindmap_node(req: MindMapNodeExplainRequest):
     if not explanation:
         explanation = req.nodeSummary or f"{node_label} is an important part of {topic_clean or 'this topic'}."
 
-    return {
+    result: dict[str, Any] = {
         "nodeLabel": node_label,
         "explanation": explanation,
         "example": example,
         "page": page_num,
         "source_reference": f"{filename_clean}, Page {page_num}" if filename_clean and page_num else "",
     }
+    if should_localize:
+        result = await localize_study_result(result, language)
+    return result
 
 
 @router.post("/api/study/exam-revision")
@@ -1184,13 +1254,14 @@ async def generate_exam_revision(req: ExamRevisionRequest):
         raise HTTPException(status_code=422, detail="No readable textbook content found for exam revision.")
 
     context_text = _format_context(chunks)
+    prompt_lang, should_localize = _resolve_study_prompt_language(language, context_text)
 
     # Pass 1: Exam Key Points + Likely Subjective Questions (short/long answer with marks & model answers).
     pack_system = "\n".join(
         [
             "You are an experienced school board teacher preparing a focused Exam Revision Pack.",
             _grade_guidance(prof.grade),
-            f"CRITICAL LANGUAGE RULE: Write ALL key points, exam questions, and model answers strictly in natural, clear {language}.",
+            f"CRITICAL LANGUAGE RULE: Write ALL key points, exam questions, and model answers strictly in natural, clear {prompt_lang}.",
             "STRICT RULES:",
             "- Use ONLY facts and concepts with definite answers in TEXTBOOK EXCERPTS (no unanswered student discussion prompts).",
             "- For every key_point and likely_question, provide the exact integer page_number from [Page N].",
@@ -1282,7 +1353,7 @@ async def generate_exam_revision(req: ExamRevisionRequest):
         [
             "You are an experienced school exam setter creating a timed multiple-choice revision test.",
             _grade_guidance(prof.grade),
-            f"Write all questions, options, and explanations in {language}.",
+            f"Write all questions, options, and explanations in {prompt_lang}.",
             "- Base every MCQ strictly on facts/rules whose answer IS given in TEXTBOOK EXCERPTS (never ask unanswered prompts or write 'not answered in the text').",
             "- Ask clear exam-worthy Wh-/How/What/Why questions (no True/False or Yes/No).",
             "- Provide 1 correct_answer, 3 distinct plausible wrong_options, a concise explanation, and integer page_number.",
@@ -1328,7 +1399,7 @@ async def generate_exam_revision(req: ExamRevisionRequest):
             [],
             max_needed=needed,
             existing_count=len(timed_test),
-            check_grounding=(attempt == 0 and language.lower() == "english"),
+            check_grounding=(attempt == 0 and prompt_lang.lower() == "english"),
         )
         timed_test.extend(batch)
 
@@ -1346,7 +1417,7 @@ async def generate_exam_revision(req: ExamRevisionRequest):
             *(int(c["page_number"]) for c in chunks[:2]),
         }
     )
-    return {
+    result: dict[str, Any] = {
         "title": pack_title,
         "topic": topic_clean,
         "durationMinutes": req.durationMinutes,
@@ -1361,3 +1432,6 @@ async def generate_exam_revision(req: ExamRevisionRequest):
         ),
         "sources": [{"filename": req.filename, "pages": pages_used}],
     }
+    if should_localize:
+        result = await localize_study_result(result, language)
+    return result

@@ -122,6 +122,22 @@ if not (piper_dir / 'hi_IN-rohan-medium.onnx').is_file():
     base_url = 'https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/rohan/medium/'
     for fname in ('hi_IN-rohan-medium.onnx', 'hi_IN-rohan-medium.onnx.json'):
         urllib.request.urlretrieve(base_url + fname, str(piper_dir / fname))
+# 6. Optional NLLB-200 CT2 int8 conversion (ONLY if already present in local HF cache; ~620 MB)
+nllb_dir = models / 'nllb-200-ct2-int8'
+if not (nllb_dir / 'model.bin').is_file():
+    try:
+        from huggingface_hub import snapshot_download
+        import ctranslate2
+        cached_snap = snapshot_download('facebook/nllb-200-distilled-600M', local_files_only=True)
+        print('Quantizing locally cached NLLB-200-distilled-600M to CTranslate2 int8...')
+        conv = ctranslate2.converters.TransformersConverter(
+            cached_snap,
+            copy_files=['tokenizer.json', 'sentencepiece.bpe.model', 'tokenizer_config.json', 'special_tokens_map.json'],
+            low_cpu_mem_usage=True,
+        )
+        conv.convert(str(nllb_dir), quantization='int8', force=True)
+    except Exception:
+        print('Optional NLLB-200 cache not found locally; skipping translation model conversion.')
 print('Offline model check complete.')
 "@
     $TempPy = Join-Path $env:TEMP "vidhya_setup_models.py"

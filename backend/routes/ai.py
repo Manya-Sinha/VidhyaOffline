@@ -12,6 +12,7 @@ from ..ollama_client import (
     stream_ollama_chat,
 )
 from ..rag import retrieve_relevant_chunks
+from ..translator import LANGUAGE_META, is_nllb_available, localize_markdown_answer
 
 router = APIRouter()
 
@@ -142,6 +143,15 @@ def _resolve_response_language(pref_language: str, message: str) -> str:
     return pref
 
 
+def _should_localize_tutor_reply(response_language: str) -> bool:
+    """Translate accurate English LLM output locally when student explicitly selected a South Indian language."""
+    return (
+        response_language in _RELIABLE_ENGLISH_ONLY_NOTE
+        and response_language in LANGUAGE_META
+        and is_nllb_available()
+    )
+
+
 def build_system_prompt(mode: str, profile: StudentProfile | None, response_language: str | None = None) -> str:
     prof = profile or StudentProfile()
     language = (response_language or prof.language or "English").strip() or "English"
@@ -156,7 +166,11 @@ def build_system_prompt(mode: str, profile: StudentProfile | None, response_lang
         "- When a student asks to list numbers or items in a range (such as prime numbers from 1 to 100), always give the COMPLETE accurate list for the full range before adding a brief explanation.",
         "- Do not repeat the same label or sentence multiple times.",
     ]
-    if language in _RELIABLE_ENGLISH_ONLY_NOTE and mode in {"general", "textbook"}:
+    if _should_localize_tutor_reply(language) and mode in {"general", "textbook"}:
+        lines.append(
+            "LANGUAGE CLARITY RULE: Write accurate explanations in simple, clear English prose (do NOT sprinkle non-English parenthetical words; the response will be translated accurately after generation)."
+        )
+    elif language in _RELIABLE_ENGLISH_ONLY_NOTE and mode in {"general", "textbook"}:
         lines.append(
             f"LANGUAGE CLARITY RULE: Write accurate explanations primarily in simple, clear English with standard subject terms (small offline models lose factual accuracy when translating technical topics purely into {language}); only add a short {language} word or phrase in parentheses if clearly known."
         )
@@ -370,9 +384,12 @@ async def list_ai_models():
 @router.post("/api/ai/chat", response_model=ChatResponse)
 async def chat_endpoint(req: ChatRequest):
     prof = req.profile or StudentProfile()
+    response_language = _resolve_response_language(prof.language, f"{req.message} {req.retrievalQuery}")
+    localize_reply = _should_localize_tutor_reply(response_language)
     messages, sources, short_circuit = _prepare_chat_turn(req)
     if short_circuit is not None:
-        return ChatResponse(answer=short_circuit, sources=[])
+        final_short = await localize_markdown_answer(short_circuit, response_language) if localize_reply else short_circuit
+        return ChatResponse(answer=final_short, sources=[])
 
     try:
         answer = await call_ollama_chat(
@@ -387,6 +404,8 @@ async def chat_endpoint(req: ChatRequest):
             answer = "[No response]"
         if req.mode == "textbook":
             answer = _append_missing_citation_line(answer, sources)
+        if localize_reply and answer != "[No response]":
+            answer = await localize_markdown_answer(answer, response_language)
     except Exception as exc:
         raise HTTPException(
             status_code=503,
@@ -399,13 +418,16 @@ async def chat_endpoint(req: ChatRequest):
 @router.post("/api/ai/chat/stream")
 async def chat_stream_endpoint(req: ChatRequest):
     prof = req.profile or StudentProfile()
+    response_language = _resolve_response_language(prof.language, f"{req.message} {req.retrievalQuery}")
+    localize_reply = _should_localize_tutor_reply(response_language)
     messages, sources, short_circuit = _prepare_chat_turn(req)
 
     async def event_stream():
         if short_circuit is not None:
+            final_short = await localize_markdown_answer(short_circuit, response_language) if localize_reply else short_circuit
             yield json.dumps({"type": "sources", "sources": []}, ensure_ascii=False) + "\n"
-            yield json.dumps({"type": "delta", "delta": short_circuit}, ensure_ascii=False) + "\n"
-            yield json.dumps({"type": "done", "answer": short_circuit, "sources": []}, ensure_ascii=False) + "\n"
+            yield json.dumps({"type": "delta", "delta": final_short}, ensure_ascii=False) + "\n"
+            yield json.dumps({"type": "done", "answer": final_short, "sources": []}, ensure_ascii=False) + "\n"
             return
 
         yield json.dumps({"type": "sources", "sources": sources}, ensure_ascii=False) + "\n"
@@ -420,15 +442,19 @@ async def chat_stream_endpoint(req: ChatRequest):
                 num_ctx=4096,
             ):
                 chunks.append(delta)
-                yield json.dumps({"type": "delta", "delta": delta}, ensure_ascii=False) + "\n"
+                if not localize_reply:
+                    yield json.dumps({"type": "delta", "delta": delta}, ensure_ascii=False) + "\n"
 
             full_answer = "".join(chunks).strip()
             if req.mode == "textbook" and full_answer:
                 final_with_cite = _append_missing_citation_line(full_answer, sources)
-                if len(final_with_cite) > len(full_answer):
+                if not localize_reply and len(final_with_cite) > len(full_answer):
                     extra = final_with_cite[len(full_answer) :]
                     yield json.dumps({"type": "delta", "delta": extra}, ensure_ascii=False) + "\n"
-                    full_answer = final_with_cite
+                full_answer = final_with_cite
+            if localize_reply and full_answer:
+                full_answer = await localize_markdown_answer(full_answer, response_language)
+                yield json.dumps({"type": "delta", "delta": full_answer}, ensure_ascii=False) + "\n"
             yield json.dumps(
                 {"type": "done", "answer": full_answer or "[No response]", "sources": sources},
                 ensure_ascii=False,
