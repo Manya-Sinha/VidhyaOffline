@@ -128,12 +128,145 @@ def _clean_example_or_syntax(raw_val: str, context_text: str) -> str:
     return val
 
 
+_CONCEPT_SIGNAL_WORDS = (
+    "stands for",
+    "is called",
+    "means ",
+    "defined as",
+    "definition",
+    "for example",
+    "place value",
+    "indian place",
+    "ten thousand",
+    "thousand",
+    "hundred",
+    "nearest",
+    "round",
+    "compare",
+    "ascending",
+    "descending",
+    "expanded",
+    "pattern",
+    "sequence",
+    "formula",
+    "theorem",
+    "equation",
+    "rule",
+    "method",
+    "strategy",
+    "difference",
+    "unit",
+    "kilometre",
+    "metre",
+    "km",
+    "process",
+    "property",
+    "properties",
+    "classification",
+    "types of",
+    "syntax",
+)
+
+_WARMUP_STORY_PHRASES = (
+    "when was the last time",
+    "ask the elders",
+    "to pass time",
+    "fearing punishment",
+    "thief stole",
+    "your majesty",
+    "human beings have always been",
+    "far fewer vehicles",
+    "play with your friends",
+    "share your thoughts in class",
+    "circle the numbers",
+    "write 5 numbers",
+    "fill in the blanks",
+)
+
+_MINDMAP_PLACEHOLDER_RE = re.compile(
+    r"^(?:\.{2,}|branch\s*\d*|sub-?(?:concept|node|topic)\s*\d*[a-z]?|topic\s*\d*|placeholder|concept branch|key subconcept)$",
+    re.IGNORECASE,
+)
+
+
+def _extract_raw_mindmap_root(parsed: dict[str, Any], default_title: str) -> dict[str, Any] | None:
+    """Support nested {'root': {...}}, sibling {'root': {...}, 'children': [...]}, and flat {'branches': [...]} outputs."""
+    if not isinstance(parsed, dict):
+        return None
+    raw_branches = parsed.get("children") or parsed.get("branches") or parsed.get("subtopics")
+    raw_root_obj = parsed.get("root")
+    if isinstance(raw_root_obj, dict):
+        root_copy = dict(raw_root_obj)
+        if not (root_copy.get("children") or root_copy.get("subtopics") or root_copy.get("branches")) and isinstance(
+            raw_branches, list
+        ):
+            root_copy["children"] = raw_branches
+        return root_copy
+    if isinstance(raw_branches, list) and raw_branches:
+        title_txt = re.sub(r"\s+", " ", str(parsed.get("title") or parsed.get("root_label") or default_title)).strip()
+        summary_txt = re.sub(r"\s+", " ", str(parsed.get("root_summary") or parsed.get("overview") or "")).strip()
+        return {
+            "label": title_txt or default_title,
+            "summary": summary_txt,
+            "page_number": parsed.get("page_number"),
+            "children": raw_branches,
+        }
+    if "children" in parsed or "subtopics" in parsed:
+        return parsed
+    return None
+
+
+def _compact_chunk_text(text: str, max_len: int = 380) -> str:
+    """Merge multi-line PDF table cells into compact lines while preserving instructional text."""
+    lines = [re.sub(r"_{3,}", "___", ln).strip() for ln in (text or "").splitlines() if ln.strip()]
+    merged: list[str] = []
+    short_buf: list[str] = []
+    for ln in lines:
+        is_short_cell = len(ln) <= 14 or bool(re.fullmatch(r"[\d,.\-+*/=<>₹()%:\s]+", ln))
+        if is_short_cell:
+            short_buf.append(ln)
+            if len(" ".join(short_buf)) >= 72:
+                merged.append(" ".join(short_buf))
+                short_buf = []
+        else:
+            if short_buf:
+                merged.append(" ".join(short_buf))
+                short_buf = []
+            merged.append(ln)
+    if short_buf:
+        merged.append(" ".join(short_buf))
+    out = re.sub(r"\s+", " ", " | ".join(merged)).strip()
+    if len(out) > max_len:
+        cut = out[:max_len].rsplit(" ", 1)[0].strip()
+        out = cut or out[:max_len]
+    return out
+
+
+def _concept_density_score(text: str, chunk_idx: int) -> float:
+    """Score a textbook chunk by instructional/conceptual density vs warm-up stories or bare drills."""
+    lower = text.lower()
+    words = re.findall(r"[A-Za-z\u0900-\u0dff]{2,}", text)
+    if len(words) < 12:
+        return -10.0
+    pos = sum(2.5 for kw in _CONCEPT_SIGNAL_WORDS if kw in lower)
+    neg = sum(3.0 for kw in _WARMUP_STORY_PHRASES if kw in lower)
+    if "=" in text or "×" in text or "+" in text:
+        pos += 2.0
+    if "you?" in lower or "where did you" in lower or "how did you" in lower:
+        neg += 4.0
+    if chunk_idx == 0 and "?" in text[:220]:
+        neg += 4.0
+    alpha_ratio = min(1.0, len(words) / 45.0)
+    return pos + alpha_ratio * 2.0 - neg
+
+
 def _select_study_chunks(
     filename: str,
     topic: str = "",
     max_chunks: int = 6,
     max_chars: int = 3400,
     randomize_sampling: bool = False,
+    prefer_concepts: bool = False,
 ) -> list[dict[str, Any]]:
     filename_clean = (filename or "").strip()
     if not filename_clean:
@@ -151,24 +284,71 @@ def _select_study_chunks(
         all_chunks = get_book_chunks(filename_clean)
         content_chunks = [c for c in all_chunks if not _is_front_matter(c["text"])]
         pool = content_chunks if len(content_chunks) >= 2 else all_chunks
-        prose_pool = [c for c in pool if not _is_digit_table_chunk(c["text"])]
-        if len(prose_pool) >= max(2, min(max_chunks, len(pool) // 2)):
-            pool = prose_pool
         if len(pool) <= max_chunks:
             chunks = list(pool)
-        elif randomize_sampling:
-            indices = sorted(random.sample(range(len(pool)), max_chunks))
-            chunks = [pool[i] for i in indices]
+        elif prefer_concepts:
+            scored: list[tuple[int, float, dict[str, Any]]] = []
+            for idx, ch in enumerate(pool):
+                comp = _compact_chunk_text(ch["text"], max_len=380)
+                sc = _concept_density_score(comp, idx)
+                scored.append((idx, sc, {**ch, "text": comp}))
+            valid = [item for item in scored if item[1] > -5.0] or scored
+            if len(valid) <= max_chunks:
+                chunks = [item[2] for item in valid]
+            else:
+                picked: list[tuple[int, float, dict[str, Any]]] = []
+                used_indices: set[int] = set()
+                used_pages: set[int] = set()
+                spans = min(3, max_chunks)
+                for sp in range(spans):
+                    lo = int(sp * len(valid) / spans)
+                    hi = max(lo + 1, int((sp + 1) * len(valid) / spans))
+                    span_cands = sorted(valid[lo:hi], key=lambda x: (-x[1], x[0]))
+                    chosen = next(
+                        (cand for cand in span_cands if cand[2]["page_number"] not in used_pages),
+                        span_cands[0],
+                    )
+                    picked.append(chosen)
+                    used_indices.add(chosen[0])
+                    used_pages.add(chosen[2]["page_number"])
+                remaining_cands = sorted(
+                    (cand for cand in valid if cand[0] not in used_indices),
+                    key=lambda x: (-x[1], x[0]),
+                )
+                for cand in remaining_cands:
+                    if len(picked) >= max_chunks:
+                        break
+                    if cand[2]["page_number"] not in used_pages:
+                        picked.append(cand)
+                        used_indices.add(cand[0])
+                        used_pages.add(cand[2]["page_number"])
+                for cand in remaining_cands:
+                    if len(picked) >= max_chunks:
+                        break
+                    if cand[0] not in used_indices:
+                        picked.append(cand)
+                        used_indices.add(cand[0])
+                picked.sort(key=lambda x: x[0])
+                chunks = [item[2] for item in picked]
         else:
-            step = len(pool) / max_chunks
-            chunks = [pool[int(i * step)] for i in range(max_chunks)]
+            prose_pool = [c for c in pool if not _is_digit_table_chunk(c["text"])]
+            if len(prose_pool) >= max(2, min(max_chunks, len(pool) // 2)):
+                pool = prose_pool
+            if len(pool) <= max_chunks:
+                chunks = list(pool)
+            elif randomize_sampling:
+                indices = sorted(random.sample(range(len(pool)), max_chunks))
+                chunks = [pool[i] for i in indices]
+            else:
+                step = len(pool) / max_chunks
+                chunks = [pool[int(i * step)] for i in range(max_chunks)]
 
     selected: list[dict[str, Any]] = []
     total_chars = 0
     for chunk in chunks:
         piece_len = len(chunk["text"])
         if selected and total_chars + piece_len > max_chars:
-            break
+            continue
         selected.append(chunk)
         total_chars += piece_len
     return selected
@@ -769,8 +949,9 @@ async def generate_summary(req: StudyGenerateRequest):
         chunks = _select_study_chunks(
             req.filename,
             topic=req.topic,
-            max_chunks=5,
+            max_chunks=6,
             max_chars=2600,
+            prefer_concepts=True,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -795,7 +976,8 @@ async def generate_summary(req: StudyGenerateRequest):
             f"Write the entire summary in {prompt_lang}.",
             "STRICT SUMMARY RULES:",
             mode_instruction,
-            "- Cover the major concepts, rules, and examples present in the textbook excerpts without inventing unrelated code or outside facts.",
+            "- Cover the core academic concepts, rules, definitions, methods, and worked examples present in the excerpts (ignore story warm-up questions or introductory trivia unless no other content exists).",
+            "- Never invent unrelated code or outside facts.",
             "- Cite the integer page_number from the [Page N] marker on every section, key point, and definition.",
             "- Return ONLY valid JSON.",
         ]
@@ -934,12 +1116,14 @@ def _normalize_mindmap_node(
     if not isinstance(raw_node, dict):
         return None
     label = re.sub(r"\s+", " ", str(raw_node.get("label") or raw_node.get("title") or "")).strip()
-    if not label:
+    if not label or _MINDMAP_PLACEHOLDER_RE.match(label):
         return None
     if len(label) > 72:
         label = label[:69].rstrip(" ,;:-") + "…"
 
     summary = re.sub(r"\s+", " ", str(raw_node.get("summary") or raw_node.get("description") or "")).strip()
+    if _MINDMAP_PLACEHOLDER_RE.match(summary):
+        summary = ""
     raw_children = raw_node.get("children") or raw_node.get("subtopics") or raw_node.get("branches") or []
 
     page_num: int | None = None
@@ -1013,8 +1197,9 @@ async def generate_mindmap(req: StudyGenerateRequest):
             chunks = _select_study_chunks(
                 filename_clean,
                 topic=topic_clean,
-                max_chunks=5,
+                max_chunks=6,
                 max_chars=2600,
+                prefer_concepts=True,
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1028,19 +1213,21 @@ async def generate_mindmap(req: StudyGenerateRequest):
     prompt_lang, should_localize = _resolve_study_prompt_language(language, context_text or topic_clean)
 
     source_rule = (
-        "- Use ONLY concepts, facts, and terms grounded in the TEXTBOOK EXCERPTS. Set integer page_number from [Page N].\n"
+        "- Use ONLY academic concepts, rules, formulas, definitions, methods, and skills taught in the TEXTBOOK EXCERPTS. Set integer page_number from [Page N].\n"
         if chunks
-        else "- Cover the essential concepts accurately for this student's class level. Set page_number to 0.\n"
+        else "- Cover the essential subject concepts accurately for this student's class level. Set page_number to 0.\n"
     )
     system_prompt = "\n".join(
         [
-            "You are an expert school teacher creating a structured, student-friendly concept mind map.",
+            "You are an expert subject teacher creating a concept-focused study mind map.",
             _grade_guidance(prof.grade),
             f"CRITICAL LANGUAGE RULE: Write ALL titles, node labels, and summaries strictly in clear, natural {prompt_lang}.",
-            "MIND MAP STRUCTURE RULES:",
-            "- Create 1 central root node, 3 to 4 concise main branches covering distinct big ideas, and 2 sub-nodes under each branch.",
-            "- Keep each label short and scannable (2 to 5 words) so nodes fit neatly on an interactive diagram.",
-            "- Give every node a concise 1-sentence summary adapted to the student's Class.",
+            "STRICT CONCEPT EXTRACTION RULES:",
+            "- Extract ONLY the actual academic subject concepts, definitions, rules, methods, and problem-solving skills taught across ALL pages shown (e.g., for Maths: Place Value, Ten Thousands, Comparing Numbers, Rounding Off Numbers, Expanded Form, Distance Units; for Science/History: core concepts, processes, laws, events).",
+            "- IGNORE chapter story hooks, introductory warm-up questions, characters, or vague chapter-title phrasing (NEVER create vague nodes like 'Why do we travel?', 'How much do we travel?', 'What is travel?', or 'Story introduction').",
+            "- Create 1 central subject root node naming the main topic taught, 3 to 4 distinct concept branches drawn across the different [Page N] excerpts, and 2 concise sub-nodes under each branch.",
+            "- Keep each label short and scannable (2 to 5 words) using real textbook concept names (never placeholders).",
+            "- Give every node a concise 1-sentence concept summary adapted to the student's Class.",
             source_rule.rstrip(),
             "- Return ONLY valid JSON.",
         ]
@@ -1052,20 +1239,24 @@ async def generate_mindmap(req: StudyGenerateRequest):
     fallback_title = map_subject
 
     for attempt in range(2):
-        retry_hint = " CRITICAL: Return strict valid JSON with non-empty branches." if attempt > 0 else ""
+        retry_hint = (
+            " CRITICAL: Include at least 3 distinct academic concept branches across multiple pages (with 2 sub-nodes per branch), ignoring story/warm-up text."
+            if attempt > 0
+            else ""
+        )
         if chunks:
             user_prompt = (
-                f"Create an interactive study mind map from '{filename_clean}'"
-                + (f" on chapter/topic '{topic_clean}'" if topic_clean else "")
+                f"Create a 3-level concept mind map covering the key subject concepts taught across all excerpts of '{filename_clean}'"
+                + (f" on '{topic_clean}'" if topic_clean else "")
                 + f". {_grade_short_reminder(prof.grade)}{retry_hint}\n"
-                + 'Schema: {"title":"...","root":{"label":"...","summary":"...","page_number":1,"children":[{"label":"...","summary":"...","page_number":1,"children":[{"label":"...","summary":"...","page_number":1}]}]}}.\n\n'
+                + 'Include 3-4 concept branches (each with 2 subtopics). Return JSON: {"title":"...","root_summary":"...","branches":[{"label":"...","summary":"...","page_number":1,"subtopics":[{"label":"...","summary":"...","page_number":1}]}]}.\n\n'
                 + context_text
             )
         else:
             user_prompt = (
-                f"Create a clear interactive study mind map for school students on the topic: '{topic_clean}'. "
+                f"Create a clear interactive 3-level concept mind map for school students on the topic: '{topic_clean}'. "
                 f"{_grade_short_reminder(prof.grade)}{retry_hint}\n"
-                + 'Schema: {"title":"...","root":{"label":"...","summary":"...","page_number":0,"children":[{"label":"...","summary":"...","page_number":0,"children":[{"label":"...","summary":"...","page_number":0}]}]}}.'
+                + 'Include 3-4 concept branches (each with 2 subtopics). Return JSON: {"title":"...","root_summary":"...","branches":[{"label":"...","summary":"...","page_number":0,"subtopics":[{"label":"...","summary":"...","page_number":0}]}]}.'
             )
 
         try:
@@ -1085,7 +1276,7 @@ async def generate_mindmap(req: StudyGenerateRequest):
         if not parsed:
             continue
 
-        raw_root = parsed.get("root") if isinstance(parsed.get("root"), dict) else (parsed if "children" in parsed else None)
+        raw_root = _extract_raw_mindmap_root(parsed, map_subject)
         candidate_root = _normalize_mindmap_node(
             raw_root,
             node_id="root",
@@ -1093,11 +1284,20 @@ async def generate_mindmap(req: StudyGenerateRequest):
             filename=filename_clean,
             chunks=chunks,
         )
-        if candidate_root and len(candidate_root.get("children") or []) >= 2:
+        branch_list = candidate_root.get("children") or [] if candidate_root else []
+        subnode_branches = sum(1 for br in branch_list if br.get("children"))
+        if candidate_root and len(branch_list) >= 3 and subnode_branches >= 2:
             normalized_root = candidate_root
             map_title = re.sub(r"\s+", " ", str(parsed.get("title", ""))).strip() or candidate_root["label"]
             break
-        if candidate_root and len(candidate_root.get("children") or []) >= 1 and fallback_root is None:
+        if candidate_root and len(branch_list) >= 2 and (
+            fallback_root is None
+            or len(branch_list) + subnode_branches
+            > len(fallback_root.get("children") or []) + sum(1 for br in (fallback_root.get("children") or []) if br.get("children"))
+        ):
+            fallback_root = candidate_root
+            fallback_title = re.sub(r"\s+", " ", str(parsed.get("title", ""))).strip() or candidate_root["label"]
+        elif candidate_root and len(branch_list) >= 1 and fallback_root is None:
             fallback_root = candidate_root
             fallback_title = re.sub(r"\s+", " ", str(parsed.get("title", ""))).strip() or candidate_root["label"]
 

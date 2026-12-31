@@ -588,6 +588,74 @@ class VidhyaBackendRoutesTest(unittest.TestCase):
 
         self.client.delete("/api/documents/travel_kn.pdf")
 
+    def test_10_concept_chunking_and_placeholder_filtering(self) -> None:
+        raw_table = "TTh\nTh\nH\nT\nO\n1\n0\n0\n0\n0\nLook at the place value chart."
+        compacted = study_route._compact_chunk_text(raw_table)
+        self.assertIn("TTh Th H T O", compacted)
+        self.assertIn("Look at the place value chart.", compacted)
+
+        story_intro = (
+            "We the Travellers I. When was the last time you went on a long trip? "
+            "Where did you go? How did you travel? Ask the elders who went with you."
+        )
+        concept_text = (
+            "In the Indian place value chart, TTh stands for Ten Thousand. "
+            "10 Hundreds = 1 Thousand = 1,000 and 10 Thousands = 10,000. For example, 2,346 rounds to nearest hundred 2,300."
+        )
+        self.assertGreater(
+            study_route._concept_density_score(concept_text, 1),
+            study_route._concept_density_score(story_intro, 0),
+        )
+
+        # Placeholder mindmap labels must be rejected instead of rendered
+        norm = study_route._normalize_mindmap_node(
+            {
+                "label": "Place Value",
+                "summary": "Core place value system",
+                "page_number": 2,
+                "children": [
+                    {"label": "Branch 1", "summary": "...", "page_number": 2},
+                    {"label": "Subconcept 1a", "summary": "valid?", "page_number": 2},
+                    {"label": "Indian Place Value", "summary": "Uses TTh, Th, H, T, O.", "page_number": 2},
+                ],
+            },
+            node_id="root",
+            depth=0,
+            filename="math.pdf",
+            chunks=[{"page_number": 2, "text": concept_text}],
+        )
+        self.assertIsNotNone(norm)
+        child_labels = [c["label"] for c in norm["children"]]
+        self.assertEqual(child_labels, ["Indian Place Value"])
+
+        # Sibling children and flat branches shapes must also normalize cleanly
+        sibling_root = study_route._extract_raw_mindmap_root(
+            {
+                "title": "Place Value",
+                "root": {"label": "Place Value", "summary": "Digits have values by position."},
+                "children": [{"label": "TTh", "summary": "Ten Thousands", "page_number": 2}],
+            },
+            "Fallback",
+        )
+        self.assertEqual(len(sibling_root["children"]), 1)
+
+        flat_root = study_route._extract_raw_mindmap_root(
+            {
+                "title": "Place Value",
+                "root_summary": "Understanding multi-digit numbers.",
+                "branches": [
+                    {
+                        "label": "Rounding Off",
+                        "summary": "Estimate to nearest ten or hundred.",
+                        "subtopics": [{"label": "Nearest Hundred", "summary": "Check tens digit."}],
+                    }
+                ],
+            },
+            "Fallback",
+        )
+        self.assertEqual(flat_root["label"], "Place Value")
+        self.assertEqual(flat_root["children"][0]["label"], "Rounding Off")
+
 
 if __name__ == "__main__":
     unittest.main()
